@@ -80,6 +80,22 @@ def discover(states: list[dict[str, Any]]) -> dict[str, Any]:
             curve.append({"entity_id": eid, "name": name, "value": s.get("state")})
 
     power.sort(key=lambda x: -x["score"])
+    # Kurvans lutning/slutpunkt styr framledningen direkt; rumsbörvärdet gör
+    # det bara med rumsgivarpåverkan. Krets 2 (_2) väljs aldrig först.
+    for c in curve:
+        low = f"{c['entity_id']} {c['name']}".lower()
+        c["score"] = (
+            -1
+            if c["entity_id"].endswith("_2")
+            else 3
+            if re.search(r"curver|heat_set_2|kurvlutning|slope", low)
+            else 2
+            if re.search(r"parallel|offset", low)
+            else 0
+            if re.search(r"room.?temp.?setpoint", low)
+            else 1
+        )
+    curve.sort(key=lambda x: -x["score"])
 
     def pick(pattern: str) -> list[str]:
         return [e["entity_id"] for e in energy if re.search(pattern, e["entity_id"] + e["name"], re.I)]
@@ -89,7 +105,7 @@ def discover(states: list[dict[str, Any]]) -> dict[str, Any]:
         hot_water_kwh_entities=pick(r"compr.*(hot|warm|wat)|aux.*cons.*(hot|wat)"),
         heat_out_kwh_entities=pick(r"supp.*energy.*heat(?!.*water)|delivered.*heat"),
         hot_water_out_kwh_entities=pick(r"supp.*energy.*(hot|wat)"),
-        curve_entity=curve[0]["entity_id"] if curve else None,
+        curve_entity=curve[0]["entity_id"] if curve and curve[0]["score"] >= 0 else None,
         forward_setpoint_entity=forward_sp,
         hot_water_temp_entity=dhw_top or dhw_setpoint,
         aux_entity=aux,

@@ -8,6 +8,7 @@ from datetime import date, datetime, timedelta
 import numpy as np
 
 from .config import Level, Setup
+from .control import curve_effect_for
 from .model import HouseModel, indoor_entities
 from .rooms import RoomStat, room_stats
 from .simulate import DT, house_band, simulate_day
@@ -141,7 +142,11 @@ def book_day(
     cop_base = store.get("cop_baseline")
     # Bättre verkningsgrad räknas bara in när kurvan bevisligen påverkar
     # framledningen och hemopt faktiskt har sänkt den.
-    curve_works = (store.get("curve_effect") or {}).get("ok") and (store.get("curve") or {}).get("offset")
+    eff = curve_effect_for(store, setup)
+    cv = store.get("curve") or {}
+    curve_works = bool(
+        eff and eff.get("ok") and cv.get("entity") == setup.heat_pump.curve_entity and cv.get("offset")
+    )
     if active != Level.OFF and cop_base and hp_ok and curve_works:
         out_sum = sum((r["heat_out"] or 0) for r in hp.values())
         in_sum = sum((r["heat_kwh"] or 0) for r in hp.values())

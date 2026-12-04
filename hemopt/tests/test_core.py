@@ -318,3 +318,93 @@ def test_api_reads_json_bodies(tmp_path):
         # Utan inställningar går nivå 2 inte att välja, men anropet ska läsas (inte 422).
         assert client.post("api/level", json={"level": 2}).status_code == 409
         assert client.post("api/rooms/finns_inte", json={"target": 21}).status_code == 404
+
+
+class FakeHA:
+    def __init__(self, values):
+        self.values = dict(values)
+        self.writes = []
+
+    async def state(self, entity):
+        return {"state": "heat", "attributes": {"temperature": self.values.get(entity)}}
+
+    async def set_temperature(self, entity, value):
+        self.writes.append((entity, value))
+        self.values[entity] = value
+
+
+def _noon(monkeypatch):
+    import time as _t
+
+    from hemopt import control
+
+    monkeypatch.setattr(
+        control.time, "localtime", lambda *a: _t.struct_time((2026, 12, 4, 12, 0, 0, 4, 338, 0))
+    )
+
+
+def test_curve_state_follows_entity(tmp_path, monkeypatch):
+    import asyncio
+
+    from hemopt.config import HeatPump
+    from hemopt.control import Controller
+
+    _noon(monkeypatch)
+    store = Store(tmp_path / "t.db")
+    # Utgångsläge sparat för ett annat reglage (rumsbörvärdet 16,5).
+    store.put("curve", {"reference": 16.5, "offset": -1.0, "last_day": "2026-01-01"})
+    ha = FakeHA({"climate.curver": 48.6})
+    ctl = Controller(ha, store)
+    setup = Setup(heat_pump=HeatPump(curve_entity="climate.curver", curve_max_total=6))
+    msg = asyncio.run(ctl.adjust_curve(setup, Level.ENERGY, deficit=0.0, surplus_share=0.8))
+    assert ha.writes == [("climate.curver", 48.1)] and "Sänkte" in msg
+    assert store.get("curve")["reference"] == 48.6
+    asyncio.run(ctl.restore_curve(setup, "test"))
+    assert ha.values["climate.curver"] == 48.6
+
+
+def test_curve_raises_faster_than_it_lowers(tmp_path, monkeypatch):
+    import asyncio
+
+    from hemopt.config import HeatPump
+    from hemopt.control import Controller
+
+    _noon(monkeypatch)
+    store = Store(tmp_path / "t.db")
+    store.put("curve", {"entity": "climate.curver", "reference": 48.6, "offset": -4.0})
+    ha = FakeHA({"climate.curver": 44.6})
+    setup = Setup(heat_pump=HeatPump(curve_entity="climate.curver", curve_max_total=6))
+    asyncio.run(
+        Controller(ha, store).adjust_curve(setup, Level.ENERGY, deficit=0.0, surplus_share=0.9, urgent=True)
+    )
+    assert ha.values["climate.curver"] == pytest.approx(46.6)  # halva sänkningen tillbaka direkt
+
+
+def test_write_backoff(tmp_path):
+    import asyncio
+
+    from hemopt.control import Controller
+
+    ha = FakeHA({})
+    ctl = Controller(ha, Store(tmp_path / "t.db"))
+    # Molnet visar fortfarande det gamla värdet: skriv inte om direkt.
+    assert asyncio.run(ctl._write("climate.a", 21.0, 20.5, "test"))
+    assert not asyncio.run(ctl._write("climate.a", 21.0, 20.5, "test"))
+    assert len(ha.writes) == 1
+
+
+def test_discovery_prefers_curve_slope():
+    from hemopt.discovery import discover
+
+    def climate(eid, t):
+        return {"entity_id": eid, "attributes": {"temperature": t, "friendly_name": eid}}
+
+    found = discover(
+        [
+            climate("climate.h66_hproom_temp_setpoint", 16.5),
+            climate("climate.h66_hpheat_set_2_curver_2", 35.0),
+            climate("climate.h66_hpheat_set_2_curver", 48.6),
+            climate("climate.h66_hpheat_set_1_curvel", 20.0),
+        ]
+    )
+    assert found["suggestion"]["heat_pump"]["curve_entity"] == "climate.h66_hpheat_set_2_curver"

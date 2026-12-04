@@ -59,9 +59,12 @@ används de inte, eftersom priset då är detsamma hela dygnet.
 ## Säkerhet
 
 * Rummen hålls alltid inom det band du valt under **Rum**.
-* Värmekurvan ändras högst en gång per dygn, i små steg och inom ±3 grader från
-  utgångsläget. Den sänks aldrig när något rum redan är för kallt, och lämnas
-  orörd om hemopt ser att den inte påverkar framledningen.
+* Värmekurvan sänks högst ett litet steg per dygn och aldrig mer än en gräns
+  från utgångsläget (±3 grader som standard). Den höjs snabbare än den sänks:
+  blir rummen kalla höjs den direkt. Den sänks aldrig när något rum redan är
+  för kallt, och lämnas orörd om hemopt ser att den inte påverkar framledningen.
+* Välj kurvans lutning eller slutpunkt som reglage (IVT: CurveR). Rumsbörvärdet
+  i värmepumpen påverkar bara framledningen om rumsgivarpåverkan är på.
 * Allt hemopt skrivit till Home Assistant syns under **Vad hemopt har gjort**.
 
 ## Uppgradering från 0.x

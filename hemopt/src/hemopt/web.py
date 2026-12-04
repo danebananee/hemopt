@@ -17,6 +17,7 @@ from pydantic import BaseModel
 
 from . import __version__
 from .config import FLEX_NAMES, LEVEL_NAMES, Level, Runtime, Setup
+from .control import curve_effect_for
 from .engine import Engine
 from .model import MODEL_VERSION
 
@@ -134,7 +135,7 @@ def create_app(runtime: Runtime | None = None) -> FastAPI:
                 "per_degree": round(e.model.per_degree * 100),
                 "cop": e.model.cop_heat and round(e.model.cop_heat, 2),
                 # False när kurvjusteringen bevisligen inte påverkar framledningen
-                "curve_ok": (e.store.get("curve_effect") or {}).get("ok"),
+                "curve_ok": (curve_effect_for(e.store, s) or {}).get("ok"),
             },
         }
 

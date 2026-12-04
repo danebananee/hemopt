@@ -12,7 +12,7 @@ import numpy as np
 
 from . import ledger, prices
 from .config import LEVEL_NAMES, ExtPort, Level, Runtime, Setup, migrate_profile
-from .control import Controller, apply_ext, curve_effect, plan_fraction
+from .control import Controller, apply_ext, curve_effect, curve_effect_for, plan_fraction
 from .discovery import discover
 from .ha import HomeAssistant, as_float, power_kw
 from .model import HouseModel, fit
@@ -209,7 +209,10 @@ class Engine:
         await self._backfill_safe()
         self.stats = room_stats(self.store, self.setup, int(time.time()))
         if self.store.get("curve_effect_day") != date.today().isoformat():
-            self.store.put("curve_effect", curve_effect(self.store, self.setup, int(time.time())))
+            eff = curve_effect(self.store, self.setup, int(time.time()))
+            # Ett tidigare resultat för samma reglage behålls tills det finns nog data för ett nytt.
+            if eff is not None or curve_effect_for(self.store, self.setup) is None:
+                self.store.put("curve_effect", eff)
             self.store.put("curve_effect_day", date.today().isoformat())
         if await self.sync_heat_pump() > 48:
             # Mycket ny värmepumpsdata (första hämtningen): räkna om allt.
@@ -232,8 +235,7 @@ class Engine:
             self.store.put("ledger_day", today)
             self.store.put("ledger_rebuild", False)
             _LOGGER.info("bokförde %d dygn", n)
-        if datetime.now().hour >= 11:
-            await self.curve_step()
+        await self.curve_step()  # adjust_curve avgör när det är dags
 
     async def backfill_rooms(self) -> None:
         """Första gången: hämta termostaternas senaste vecka från Home
@@ -297,13 +299,13 @@ class Engine:
     async def curve_step(self) -> None:
         if self.level == Level.OFF or not self.setup.heat_pump.curve_entity:
             return
-        effect = self.store.get("curve_effect")
+        effect = curve_effect_for(self.store, self.setup)
         if effect and not effect.get("ok"):
             # Kurvjusteringen påverkar inte framledningen i den här värmepumpen.
             await self.control.restore_curve(self.setup, "värmekurvan påverkar inte framledningen")
             return
         now = int(time.time())
-        deficits, idle = [], []
+        deficits, recent, idle = [], [], []
         starving = False
         for r in self.setup.active_rooms:
             # Rum som alltid värmer eller aldrig värmer säger inget om kurvan,
@@ -318,6 +320,9 @@ class Engine:
             gaps = [tgt[h] - temp[h] for h in temp if h in tgt]
             if gaps:
                 deficits.append(float(np.mean(np.maximum(gaps, 0))))
+            last3 = [tgt[h] - temp[h] for h in temp if h in tgt and h >= now - 3 * 3600]
+            if last3:
+                recent.append(float(np.mean(np.maximum(last3, 0))))
             heat = self.store.hourly_means([f"{r.climate_entity}:heating"], now - 86400, now)
             vals = list(heat[f"{r.climate_entity}:heating"].values())
             if vals:
@@ -330,6 +335,7 @@ class Engine:
             max(deficits),
             float(np.mean(idle)) if idle else 0.0,
             allow_lower=not starving,
+            urgent=bool(recent) and max(recent) > 0.6,
         )
         if msg:
             self.event(msg)
