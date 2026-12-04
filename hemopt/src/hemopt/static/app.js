@@ -34,7 +34,7 @@ tabs.forEach((b) => b.addEventListener("click", () => show(b.dataset.tab)));
 const LEVEL_TEXT = {
   1: "Termostaterna står där du själv ställt dem.",
   2: "Rummen hålls på lägsta temperatur du godkänt. Värmekurvan sänks så långt det går.",
-  3: "Värmer när elen är billig och låter huset svalna lite när den är dyr. Kräver kvarts- eller timpris.",
+  3: "Värmer när elen är billig och låter huset svalna lite när den är dyr. Pausar varmvattnet under dyra timmar om värmepumpen har en EXT-ingång. Kräver kvarts- eller timpris.",
 };
 
 let overview = null;
@@ -243,6 +243,15 @@ async function loadRooms() {
 
 /* ---------- inställningar ---------- */
 let setup = null, found = null, step = 0;
+const EXT = { none: "Används inte", dhw: "Blockerar varmvatten", heat: "Blockerar värme" };
+/* Sparade portar plus nyupptäckta. */
+function extPorts(s) {
+  const have = new Map(s.heat_pump.ext_ports.map((p) => [p.entity, p]));
+  for (const e of (found && found.ext) || []) {
+    if (!have.has(e.entity_id)) have.set(e.entity_id, { entity: e.entity_id, name: e.name, function: "none" });
+  }
+  return [...have.values()];
+}
 const STEPS = ["Elavtal", "Mätning", "Rum", "Värmepump"];
 const AREAS = ["SE1", "SE2", "SE3", "SE4"];
 
@@ -278,6 +287,7 @@ async function renderSetup() {
           <li><span>Rum</span><span>${s.rooms.filter((r) => r.enabled).length} st</span></li>
           <li><span>Värmepumpens mätare</span><span>${s.heat_pump.heating_kwh_entities.length ? '<span class="ok">Ja</span>' : "Nej, uppskattas"}</span></li>
           <li><span>Finjustera värmekurvan</span><span>${s.heat_pump.curve_entity ? '<span class="ok">Ja</span>' : "Nej"}</span></li>
+          ${s.heat_pump.ext_ports.map((p) => `<li><span>${p.name || p.entity}</span><span>${EXT[p.function]}</span></li>`).join("")}
         </ul>
         <div class="actions"><span></span><button class="btn primary" id="edit">Ändra</button></div>
       </article>`;
@@ -336,7 +346,10 @@ async function renderSetup() {
         <div class="choices">${sel(s.heat_pump.hot_water_kwh_entities, "hot_water_kwh_entities")}</div></details>
       <label class="field"><span>Finjustering av värmekurvan</span>
         <select id="curve">${option(found.curve, s.heat_pump.curve_entity, "Rör inte värmekurvan")}</select>
-        <small>På nivå 2 och 3 sänks kurvan högst ${num(s.heat_pump.curve_max_step, 1)} grad per dygn, och bara när alla rum håller sin temperatur.</small></label>`;
+        <small>På nivå 2 och 3 sänks kurvan högst ${num(s.heat_pump.curve_max_step, 1)} grad per dygn, och bara när alla rum håller sin temperatur.</small></label>
+      ${extPorts(s).map((p, i) => `<label class="field"><span>${p.name || p.entity}</span>
+        <select data-ext="${i}">${Object.entries(EXT).map(([k, v]) => `<option value="${k}" ${p.function === k ? "selected" : ""}>${v}</option>`).join("")}</select>
+        <small>Välj samma som ingången är inställd på i värmepumpen. Används bara på nivå 3, i högst några timmar åt gången.</small></label>`).join("")}`;
   }
   el.innerHTML = `<article class="card">
     <p class="eyebrow">Steg ${step + 1} av ${STEPS.length}</p><h2 style="margin-top:0">${STEPS[step]}</h2>${bar}${body}
@@ -382,6 +395,9 @@ function collect() {
       s.heat_pump[key] = [...document.querySelectorAll(`[data-k="${key}"]:checked`)].map((c) => c.value);
     }
     s.heat_pump.curve_entity = $("#curve").value || null;
+    const ports = extPorts(s);
+    document.querySelectorAll("[data-ext]").forEach((el) => { ports[Number(el.dataset.ext)].function = el.value; });
+    s.heat_pump.ext_ports = ports;
   }
 }
 

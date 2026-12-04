@@ -43,10 +43,13 @@ def create_app(runtime: Runtime | None = None) -> FastAPI:
         app.state.engine = engine
         hp = engine.setup.heat_pump
         if engine.store.get("migrated_from_0x") and (
-            not hp.heating_kwh_entities or "setpoint" not in (hp.hot_water_temp_entity or "")
+            not hp.heating_kwh_entities
+            or "setpoint" not in (hp.hot_water_temp_entity or "")
+            or not engine.store.get("ext_discovered")
         ):
             try:
                 engine.ensure_hp_from_discovery(await engine.discover())
+                engine.store.put("ext_discovered", True)
             except Exception:  # noqa: BLE001
                 _LOGGER.exception("kunde inte söka värmepumpens mätare")
         await engine.start()

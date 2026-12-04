@@ -6,7 +6,7 @@ from __future__ import annotations
 import re
 from typing import Any
 
-from .config import HeatPump, Room, Setup
+from .config import ExtPort, HeatPump, Room, Setup
 
 
 def _name(s: dict[str, Any]) -> str:
@@ -29,7 +29,7 @@ def _slug(text: str) -> str:
 
 
 def discover(states: list[dict[str, Any]]) -> dict[str, Any]:
-    power, outdoor, weather, thermostats, energy, curve = [], [], [], [], [], []
+    power, outdoor, weather, thermostats, energy, curve, ext = [], [], [], [], [], [], []
     temps = {}
     dhw_setpoint = None
     for s in states:
@@ -53,6 +53,8 @@ def discover(states: list[dict[str, Any]]) -> dict[str, Any]:
             weather.append({"entity_id": eid, "name": name})
         elif dom == "sensor" and dc == "energy" and attrs.get("state_class") in ("total", "total_increasing"):
             energy.append({"entity_id": eid, "name": name})
+        elif dom in ("climate", "switch") and re.search(r"ext.?control.?port|ext.?port|extern.?ingång", low):
+            ext.append({"entity_id": eid, "name": name})
         elif dom == "climate":
             modes = attrs.get("hvac_modes") or []
             if "heat" in modes and attrs.get("current_temperature") is not None:
@@ -81,6 +83,7 @@ def discover(states: list[dict[str, Any]]) -> dict[str, Any]:
         hot_water_out_kwh_entities=pick(r"supp.*energy.*(hot|wat)"),
         curve_entity=curve[0]["entity_id"] if curve else None,
         hot_water_temp_entity=dhw_setpoint,
+        ext_ports=[ExtPort(entity=e["entity_id"], name=e["name"]) for e in ext],
     )
     rooms = []
     for t in thermostats:
@@ -107,5 +110,6 @@ def discover(states: list[dict[str, Any]]) -> dict[str, Any]:
         "thermostats": thermostats,
         "energy": energy,
         "curve": curve,
+        "ext": ext,
         "temperatures": [{"entity_id": k, "name": v} for k, v in temps.items()],
     }

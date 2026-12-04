@@ -16,7 +16,10 @@ import logging
 import time
 from dataclasses import dataclass
 
+import numpy as np
+
 from .config import Level, Room, Setup
+from .ext import DHW_MAX_RUN, HEAT_MAX_RUN, MIN_GAP, block_mask, heat_block_ok
 from .ha import HomeAssistant
 from .simulate import Band
 from .store import Store
@@ -128,6 +131,73 @@ class Controller:
             await self._write(ent, cur, round(new, 1), f"värmekurva: {why}")
             return f"{'Höjde' if new > cur else 'Sänkte'} värmekurvan {abs(new - cur):.1f} grader: {why}."
         return None
+
+
+async def _flag_state(ha: HomeAssistant, entity: str) -> bool | None:
+    s = await ha.state(entity)
+    if not s or s.get("state") in ("unavailable", "unknown"):
+        return None
+    if entity.startswith(("switch.", "input_boolean.")):
+        return s.get("state") == "on"
+    t = s.get("attributes", {}).get("temperature")
+    return bool(t and float(t) >= 0.5)
+
+
+async def apply_ext(
+    ctl: Controller,
+    setup: Setup,
+    level: Level,
+    day_prices: np.ndarray,
+    qi: int,
+    planned_kw: float,
+    t_in: float | None,
+    band: Band,
+    release: bool = False,
+) -> list[str]:
+    """Sätt EXT-ingångarna. ``day_prices``: dygnets kvartspriser (kr/kWh),
+    ``qi``: aktuell kvart i dygnet. Returnerar händelser att visa."""
+    now = int(time.time())
+    state = ctl.store.get("ext", {}) or {}
+    events = []
+    mask = block_mask(day_prices) if len(day_prices) else np.zeros(0, dtype=bool)
+    for p in setup.heat_pump.ext_ports:
+        if p.function not in ("dhw", "heat"):
+            continue
+        st = state.setdefault(p.entity, {"on_since": None, "off_since": 0})
+        cur = await _flag_state(ctl.ha, p.entity)
+        if cur and not st["on_since"]:
+            st["on_since"] = now  # var redan på (t.ex. efter omstart)
+        want = False
+        if level == Level.COST and not release and 0 <= qi < len(day_prices):
+            if p.function == "dhw":
+                want = bool(mask[qi])
+                max_run = DHW_MAX_RUN
+            else:
+                want = t_in is not None and heat_block_ok(
+                    planned_kw, setup.heat_pump.max_kw, float(day_prices[qi]), day_prices, t_in, band.lo
+                )
+                max_run = HEAT_MAX_RUN
+            # Säkerhet: aldrig längre block än tillåtet, och vila emellan.
+            if want and st["on_since"] and now - st["on_since"] > max_run * 900 + 300:
+                want = False
+            if want and not st["on_since"] and now - (st["off_since"] or 0) < MIN_GAP * 900 - 300:
+                want = False
+        if cur is None or cur == want:
+            if cur is not None and not want and st["on_since"]:
+                st["on_since"], st["off_since"] = None, now
+            continue
+        await ctl.ha.set_flag(p.entity, want)
+        ctl.store.log_write(now, p.entity, float(cur), float(want), f"EXT {p.function}")
+        what = "varmvattnet" if p.function == "dhw" else "värmen"
+        if want:
+            st["on_since"] = now
+            events.append(f"Pausade {what} under dyr el.")
+        else:
+            st["on_since"], st["off_since"] = None, now
+            events.append(f"Släppte pausen för {what}.")
+        _LOGGER.info("EXT %s (%s) -> %s", p.entity, p.function, want)
+    ctl.store.put("ext", state)
+    return events
 
 
 def plan_fraction(temps: list[float], band: Band, ahead: int = 4) -> float | None:

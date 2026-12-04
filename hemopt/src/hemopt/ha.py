@@ -60,6 +60,14 @@ class HomeAssistant:
         else:
             raise ValueError(f"kan inte styra {entity_id}")
 
+    async def set_flag(self, entity_id: str, on: bool) -> None:
+        """Slå på/av en EXT-ingång: H66 visar dem som climate med 0/1."""
+        domain = entity_id.split(".", 1)[0]
+        if domain in ("switch", "input_boolean"):
+            await self.call(domain, "turn_on" if on else "turn_off", {"entity_id": entity_id})
+        else:
+            await self.set_temperature(entity_id, 1.0 if on else 0.0)
+
     async def hourly_forecast(self, weather_entity: str) -> list[dict[str, Any]]:
         try:
             r = await self._http.post(

@@ -15,6 +15,9 @@ användning.
   räknas nivå 1 upp med värmepumpens förbättrade COP, så att kurvsänkningens
   besparing syns.
 * **Styrning** (`control.py`): rummens börvärden och värmekurvans finjustering.
+* **EXT** (`ext.py`): blockering av varmvatten eller värme via värmepumpens
+  externa ingång. Blocken väljs så att det uppskjutna hamnar i en billigare
+  kvart.
 
 ## Utveckling
 

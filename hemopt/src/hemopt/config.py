@@ -64,6 +64,18 @@ class Price(BaseModel):
     vat: float = 0.25
 
 
+EXT_FUNCTIONS = {"none": "Används inte", "dhw": "Blockerar varmvatten", "heat": "Blockerar värme"}
+
+
+class ExtPort(BaseModel):
+    """En extern ingång på värmepumpen. ``function`` ska motsvara det som är
+    inställt i värmepumpen."""
+
+    entity: str
+    name: str = ""
+    function: str = "none"  # none | dhw | heat
+
+
 class HeatPump(BaseModel):
     # Kumulativa elmätare (kWh) för värmepumpens uppvärmning respektive
     # varmvatten. Saknas de uppskattas värmen ur husets totala förbrukning.
@@ -78,6 +90,10 @@ class HeatPump(BaseModel):
     curve_max_step: float = 0.5
     curve_max_total: float = 3.0
     hot_water_temp_entity: str | None = None  # bara läsning, för tips
+    ext_ports: list[ExtPort] = Field(default_factory=list)
+
+    def ext(self, function: str) -> list[ExtPort]:
+        return [p for p in self.ext_ports if p.function == function]
 
 
 class Setup(BaseModel):

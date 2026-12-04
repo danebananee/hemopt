@@ -11,8 +11,8 @@ from typing import Any
 import numpy as np
 
 from . import ledger, prices
-from .config import LEVEL_NAMES, Level, Runtime, Setup, migrate_profile
-from .control import Controller, plan_fraction
+from .config import LEVEL_NAMES, ExtPort, Level, Runtime, Setup, migrate_profile
+from .control import Controller, apply_ext, plan_fraction
 from .discovery import discover
 from .ha import HomeAssistant, as_float, power_kw
 from .model import HouseModel, fit
@@ -37,6 +37,7 @@ class Engine:
         self.status: dict[str, Any] = {"ha_online": False, "started": int(time.time()), "errors": []}
         self.events: list[dict[str, Any]] = []
         self._tasks: list[asyncio.Task] = []
+        self._ext_tip: tuple[float, float, int] = (0.0, 0.0, 0)
 
     # --- inställningar -------------------------------------------------------
     def _load_setup(self) -> Setup:
@@ -75,9 +76,27 @@ class Engine:
         self.store.put("level_log", log)
         self.event(f"Nivå ändrad till {LEVEL_NAMES[level]}.")
         if level == Level.OFF:
+            await self.release_ext()
             await self.control.restore_baseline(self.setup)
         else:
             await self.replan()
+
+    async def release_ext(self) -> None:
+        """Släpp alla EXT-block (nivå 1, avstängning)."""
+        try:
+            await apply_ext(
+                self.control,
+                self.setup,
+                Level.OFF,
+                np.zeros(0),
+                -1,
+                0.0,
+                None,
+                house_band(self.setup),
+                release=True,
+            )
+        except Exception:  # noqa: BLE001
+            _LOGGER.exception("kunde inte släppa EXT-ingångarna")
 
     def event(self, text: str) -> None:
         self.events.insert(0, {"ts": int(time.time()), "text": text})
@@ -87,17 +106,18 @@ class Engine:
     async def start(self) -> None:
         self._tasks = [
             asyncio.create_task(self._loop(self.sample, 60, "mätning")),
-            asyncio.create_task(self._loop(self.replan, 900, "planering", delay=20)),
+            asyncio.create_task(self._loop(self.replan, 900, "planering", delay=20, align=True)),
             asyncio.create_task(self._loop(self.hourly, 3600, "timjobb", delay=5)),
         ]
 
     async def stop(self) -> None:
         for t in self._tasks:
             t.cancel()
+        await self.release_ext()
         await self.ha.close()
         self.store.close()
 
-    async def _loop(self, fn, every: int, name: str, delay: int = 0) -> None:
+    async def _loop(self, fn, every: int, name: str, delay: int = 0, align: bool = False) -> None:
         await asyncio.sleep(delay)
         while True:
             try:
@@ -109,7 +129,8 @@ class Engine:
                 self.status["errors"] = ([f"{time.strftime('%H:%M')} {name}: {exc}"] + self.status["errors"])[
                     :5
                 ]
-            await asyncio.sleep(every)
+            # align: kör strax efter varje kvartsskifte, så EXT-block följer priset
+            await asyncio.sleep(every - time.time() % every + 15 if align else every)
 
     # --- mätning ----------------------------------------------------------------
     def tracked(self) -> list[str]:
@@ -324,6 +345,20 @@ class Engine:
             "t_in": t_in,
         }
         level = self.level
+        day_start, _ = ledger.day_bounds(date.today())
+        day_spot, _ = prices.quarter_series(self.store, day_start, 96)
+        day_prices = np.array([prices.unit_price(p, self.setup.price) for p in day_spot])
+        for text in await apply_ext(
+            self.control,
+            self.setup,
+            level,
+            day_prices,
+            (start - day_start) // Q,
+            float(power[0]),
+            self.current_indoor(),
+            band,
+        ):
+            self.event(text)
         if level == Level.OFF:
             return
         frac = plan_fraction(temps.tolist(), band) if level == Level.COST else None
@@ -380,6 +415,20 @@ class Engine:
                         f"och sparar runt {save:,.0f} kr om året.".replace(",", " "),
                     }
                 )
+        hp = s.heat_pump
+        if hp.ext_ports and not hp.ext("dhw") and hp.hot_water_kwh_entities:
+            if time.time() - self._ext_tip[0] > 3600:
+                self._ext_tip = (time.time(), *ledger.dhw_shift_saving(self.store, s))
+            _, save, days = self._ext_tip
+            if days >= 7 and save > 5:
+                out.append(
+                    {
+                        "title": "Pausa varmvattnet när elen är dyr",
+                        "text": "Ställ en EXT-ingång på att blockera varmvatten i värmepumpen och välj "
+                        f"samma under Inställningar. På nivå 3 hade det sparat {save:.0f} kr "
+                        f"de senaste {days} dygnen.",
+                    }
+                )
         if m.cop_heat and m.cop_heat < 2.6 and not m.default:
             out.append(
                 {
@@ -419,6 +468,9 @@ class Engine:
             if not getattr(hp, key) and sug.get(key):
                 setattr(hp, key, sug[key])
                 changed = True
+        if not hp.ext_ports and sug.get("ext_ports"):
+            hp.ext_ports = [ExtPort.model_validate(p) for p in sug["ext_ports"]]
+            changed = True
         sp = sug.get("hot_water_temp_entity")
         if sp and "setpoint" not in (hp.hot_water_temp_entity or ""):
             hp.hot_water_temp_entity = sp

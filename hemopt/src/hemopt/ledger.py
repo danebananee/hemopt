@@ -113,7 +113,20 @@ def book_day(
         in_sum = sum((r["heat_kwh"] or 0) for r in hp.values())
         if in_sum > 2 and out_sum > 0:
             gain = float(np.clip((out_sum / in_sum) / cop_base, 0.85, 1.5))
-    results = simulate_day(model, setup, band, times, t_out, spot, t_in, heat, other, active, cop_gain=gain)
+    results = simulate_day(
+        model,
+        setup,
+        band,
+        times,
+        t_out,
+        spot,
+        t_in,
+        heat,
+        other,
+        active,
+        cop_gain=gain,
+        dhw_actual=np.minimum(dhw, other) if len(hp) >= 22 else None,
+    )
     key = day.isoformat()
     for r in results:
         store.put_level_day(key, int(r.level), r.kwh, r.cost, r.cold_dh, r.measured)
@@ -142,6 +155,31 @@ def rebuild(
             _LOGGER.exception("kunde inte bokföra %s", day)
         day += timedelta(days=1)
     return booked
+
+
+def dhw_shift_saving(store: Store, setup: Setup, days: int = 30) -> tuple[float, int]:
+    """Vad en EXT-ingång som blockerar varmvattnet hade sparat med kvartspris
+    de senaste dygnen (kr, antal dygn)."""
+    from .ext import block_mask, shift_dhw
+    from .prices import unit_price
+
+    total, n = 0.0, 0
+    today = date.today()
+    for k in range(days, 0, -1):
+        start, end = day_bounds(today - timedelta(days=k))
+        hp = store.hp_hours(start, end)
+        pr = store.prices(start, end)
+        if len(hp) < 22 or len(pr) < 90:
+            continue
+        times = range(start, end, Q)
+        rows = [hp.get(t // 3600 * 3600) for t in times]
+        dhw = np.array([((r["dhw_kwh"] if r else 0) or 0) / 4 for r in rows])
+        q = np.array([unit_price(pr.get(t, np.nan), setup.price) for t in times])
+        if np.isnan(q).any():
+            q = np.where(np.isnan(q), np.nanmean(q), q)
+        total += float((dhw * q).sum() - (shift_dhw(dhw, block_mask(q)) * q).sum())
+        n += 1
+    return total, n
 
 
 def update_cop_baseline(store: Store, level_log: list[list[int]]) -> None:

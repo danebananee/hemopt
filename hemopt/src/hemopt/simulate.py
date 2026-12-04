@@ -21,6 +21,7 @@ from dataclasses import dataclass
 import numpy as np
 
 from .config import Level, Price, Setup
+from .ext import block_mask, shift_dhw
 from .model import HouseModel
 from .prices import contract_prices, unit_price
 
@@ -118,6 +119,7 @@ def simulate_day(
     other_actual: np.ndarray,  # all övrig el per kvart (kWh)
     active: Level,
     cop_gain: float = 1.0,
+    dhw_actual: np.ndarray | None = None,  # varmvattnets el per kvart, ingår i other_actual
 ) -> list[DayResult]:
     """``cop_gain``: hur mycket bättre värmepumpen gick idag än utan styrning
     (lägre kurva ger högre COP). Utan styrning hade samma värme krävt så
@@ -147,13 +149,20 @@ def simulate_day(
     cal = measured_kwh / ref if ref > 0.5 else 1.0
     cal = float(np.clip(cal, 0.5, 1.6))
 
+    # Nivå 3 med EXT-ingång för varmvatten: varmvattnet flyttas bort från
+    # dygnets dyraste kvartar. När nivå 3 körs syns det redan i mätningen.
+    other3 = other_actual
+    if dhw_actual is not None and setup.heat_pump.ext("dhw") and active != Level.COST:
+        other3 = other_actual - dhw_actual + shift_dhw(dhw_actual, block_mask(quarter))
+
     out = []
     for lvl in Level:
         heat = heat_actual if lvl == active else pred[lvl] * cal
         if lvl == Level.OFF and active != Level.OFF:
             heat = heat * cop_gain
         prices = quarter if lvl == Level.COST else own
-        cost = float(((heat + other_actual) * prices).sum())
+        other = other3 if lvl == Level.COST else other_actual
+        cost = float(((heat + other) * prices).sum())
         if lvl == active:
             temps = t_in_actual
         elif lvl == Level.OFF:

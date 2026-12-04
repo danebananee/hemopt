@@ -155,3 +155,44 @@ def test_migrate_profile(tmp_path):
     assert s.done and s.rooms[0].target == 19.5 and s.rooms[0].flex == 2
     assert s.heat_pump.curve_entity == "climate.kurva"
     assert s.price.adders_ore == pytest.approx((7 + 36 + 35.6) * 1.25, abs=0.1)
+
+
+def test_ext_block_mask_and_shift():
+    from hemopt.ext import DHW_MAX_RUN, block_mask, shift_dhw
+
+    price = np.full(96, 1.0)
+    price[28:52] = 3.0  # 6 dyra timmar
+    mask = block_mask(price)
+    assert mask[40:52].all() and not mask[:40].any()  # blocket slutar där priset faller
+    runs, run = [], 0
+    for m in mask:
+        run = run + 1 if m else (runs.append(run) or 0) if run else 0
+    assert max(runs + [run]) <= DHW_MAX_RUN
+    dhw = np.full(96, 0.05)
+    moved = shift_dhw(dhw, mask)
+    assert moved[mask].sum() == 0
+    assert moved.sum() == pytest.approx(dhw.sum() + dhw[mask].sum() * 0.02)
+    assert (moved * price).sum() < (dhw * price).sum()
+    assert not block_mask(np.full(96, 2.0)).any()  # platt pris: inget att vinna
+
+
+def test_ext_dhw_lowers_level3_cost():
+    from hemopt.config import ExtPort
+
+    setup = Setup(
+        total_power_entity="sensor.p",
+        outdoor_entity="sensor.o",
+        price=Price(contract="daily"),
+        rooms=[Room(key="a", name="A", climate_entity="climate.a", target=21.0, flex=1)],
+    )
+    band = house_band(setup, {"a": 21.0})
+    t0 = int(datetime(2026, 12, 1).timestamp())
+    times = np.array([t0 + i * 900 for i in range(96)])
+    args = (MODEL, setup, band, times, np.full(96, 0.0), spiky_prices())
+    rest = (np.full(96, 21.0), np.full(96, 0.5), np.full(96, 0.2), Level.OFF)
+    dhw = np.full(96, 0.05)
+    before = {r.level: r.cost for r in simulate_day(*args, *rest, dhw_actual=dhw)}
+    setup.heat_pump.ext_ports = [ExtPort(entity="climate.ext1", function="dhw")]
+    after = {r.level: r.cost for r in simulate_day(*args, *rest, dhw_actual=dhw)}
+    assert after[Level.COST] < before[Level.COST]
+    assert after[Level.OFF] == before[Level.OFF]

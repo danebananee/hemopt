@@ -34,6 +34,20 @@ termostaterna och värmekurvan till där de stod innan.
 Frivilligt men bra: värmepumpens egna energimätare (kWh). Utan dem uppskattas
 värmen ur husets totala förbrukning.
 
+## Extern ingång (EXT)
+
+Har värmepumpen en extern ingång som Home Assistant kan styra, till exempel
+via Husdatas EXT-kabel till H66, kan nivå 3 använda den:
+
+* **Blockerar varmvatten**: varmvattnet värms inte under dyra timmar utan
+  direkt efteråt. Högst tre timmar i sträck.
+* **Blockerar värme**: kompressorn pausas under en dyr topp när huset har
+  marginal. Högst två timmar i sträck.
+
+Ställ först in vad ingången gör i värmepumpen (IVT Rego 1000: servicemeny 8,
+Extern ingång 1/2). Välj sedan samma under **Inställningar → Värmepump**.
+Ingångarna släpps alltid på nivå 1 och när tillägget stoppas.
+
 ## Säkerhet
 
 * Rummen hålls alltid inom det band du valt under **Rum**.
