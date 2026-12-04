@@ -408,3 +408,36 @@ def test_discovery_prefers_curve_slope():
         ]
     )
     assert found["suggestion"]["heat_pump"]["curve_entity"] == "climate.h66_hpheat_set_2_curver"
+
+
+def test_room_deficit_ignores_preheat():
+    from hemopt.control import room_deficit
+
+    temp = {0: 20.0, 3600: 20.2, 7200: 20.4}
+    preheat = {0: 21.5, 3600: 21.5, 7200: 21.5}
+    assert room_deficit(temp, preheat, floor=20.0) == 0.0
+    assert room_deficit(temp, dict.fromkeys(temp, 20.5), floor=21.0) == pytest.approx(0.3)
+    assert room_deficit(temp, preheat, floor=21.0, since=3600) == pytest.approx(0.7)
+    assert room_deficit({}, preheat, floor=20.0) is None
+
+
+def test_restore_baseline_reports_rooms_not_yet_restored(tmp_path):
+    import asyncio
+
+    from hemopt.config import Room
+    from hemopt.control import Controller
+
+    class LaggingHA(FakeHA):
+        async def set_temperature(self, entity, value):
+            self.writes.append((entity, value))  # molnet visar inte värdet än
+
+    store = Store(tmp_path / "t.db")
+    store.put("baseline", {"a": 21.0, "b": 20.0})
+    rooms = [Room(key=k, name=k, climate_entity=f"climate.{k}", target=21) for k in "ab"]
+    setup = Setup(rooms=rooms)
+    ha = LaggingHA({"climate.a": 20.5, "climate.b": 20.0})
+    ctl = Controller(ha, store)
+    assert asyncio.run(ctl.restore_baseline(setup)) == {"a"}
+    ha.values["climate.a"] = 21.0
+    assert asyncio.run(ctl.restore_baseline(setup, only={"a"})) == set()
+    assert ha.writes == [("climate.a", 21.0)]

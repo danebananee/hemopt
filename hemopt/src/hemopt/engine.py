@@ -12,7 +12,7 @@ import numpy as np
 
 from . import ledger, prices
 from .config import LEVEL_NAMES, ExtPort, Level, Runtime, Setup, migrate_profile
-from .control import Controller, apply_ext, curve_effect, curve_effect_for, plan_fraction
+from .control import Controller, apply_ext, curve_effect, curve_effect_for, plan_fraction, room_deficit
 from .discovery import discover
 from .ha import HomeAssistant, as_float, power_kw
 from .model import HouseModel, fit
@@ -89,7 +89,8 @@ class Engine:
         self.event(f"Nivå ändrad till {LEVEL_NAMES[level]}.")
         if level == Level.OFF:
             await self.release_ext()
-            await self.control.restore_baseline(self.setup)
+            left = await self.control.restore_baseline(self.setup)
+            self.store.put("restore_pending", {"rooms": sorted(left), "until": int(time.time()) + 3 * 3600})
         else:
             await self.replan()
 
@@ -317,12 +318,11 @@ class Engine:
             temp = self.store.hourly_means([ent], now - 86400, now)[ent]
             tgt = self.store.hourly_means([f"{r.climate_entity}:target"], now - 86400, now)
             tgt = tgt[f"{r.climate_entity}:target"]
-            gaps = [tgt[h] - temp[h] for h in temp if h in tgt]
-            if gaps:
-                deficits.append(float(np.mean(np.maximum(gaps, 0))))
-            last3 = [tgt[h] - temp[h] for h in temp if h in tgt and h >= now - 3 * 3600]
-            if last3:
-                recent.append(float(np.mean(np.maximum(last3, 0))))
+            # Underskott räknas mot rummets nedre gräns, inte mot hemopts förvärmning.
+            if (d := room_deficit(temp, tgt, r.band[0])) is not None:
+                deficits.append(d)
+            if (d := room_deficit(temp, tgt, r.band[0], since=now - 3 * 3600)) is not None:
+                recent.append(d)
             heat = self.store.hourly_means([f"{r.climate_entity}:heating"], now - 86400, now)
             vals = list(heat[f"{r.climate_entity}:heating"].values())
             if vals:
@@ -437,6 +437,13 @@ class Engine:
         ):
             self.event(text)
         if level == Level.OFF:
+            # Termostater som inte tog emot sitt gamla värde vid bytet till nivå 1
+            # försöks igen (högst en gång i timmen) under tre timmar. Rum som
+            # väl visat sitt värde rörs inte, så egna ändringar får vara kvar.
+            rp = self.store.get("restore_pending") or {}
+            if rp.get("rooms") and time.time() < rp.get("until", 0):
+                left = await self.control.restore_baseline(self.setup, only=set(rp["rooms"]))
+                self.store.put("restore_pending", {**rp, "rooms": sorted(left)})
             return
         frac = plan_fraction(temps.tolist(), band) if level == Level.COST else None
         changes = await self.control.apply(self.setup, level, frac)

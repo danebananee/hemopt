@@ -1,6 +1,6 @@
 [project]
 name = "hemopt"
-version = "1.2.2"
+version = "1.2.3"
 description = "Sänker elkostnaden för värme i Home Assistant utan att tumma på komforten"
 readme = "README.md"
 requires-python = ">=3.11"

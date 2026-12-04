@@ -75,14 +75,28 @@ class Controller:
         self.store.put("baseline", base)
         return base
 
-    async def restore_baseline(self, setup: Setup) -> None:
+    async def restore_baseline(self, setup: Setup, only: set[str] | None = None) -> set[str]:
+        """Ställ tillbaka termostaternas egna värden (och kurvan). Returnerar
+        rummen som ännu inte visar sitt värde: molnstyrda termostater kan
+        släpa eller misslyckas utan felmeddelande. ``only``: försök bara
+        med dessa rum igen (kurvan rörs då inte)."""
         base = self.store.get("baseline", {}) or {}
+        pending: set[str] = set()
         for r in setup.active_rooms:
-            if r.key in base:
-                s = await self.ha.state(r.climate_entity)
-                cur = (s or {}).get("attributes", {}).get("temperature")
+            if r.key not in base or (only is not None and r.key not in only):
+                continue
+            s = await self.ha.state(r.climate_entity)
+            cur = (s or {}).get("attributes", {}).get("temperature")
+            if cur is not None and abs(float(cur) - base[r.key]) < 0.05:
+                continue
+            pending.add(r.key)
+            try:
                 await self._write(r.climate_entity, cur, base[r.key], "nivå 1: återställd")
-        await self.restore_curve(setup, "nivå 1: kurvan återställd")
+            except Exception:  # noqa: BLE001 – försöks igen
+                _LOGGER.exception("kunde inte återställa %s", r.name)
+        if only is None:
+            await self.restore_curve(setup, "nivå 1: kurvan återställd")
+        return pending
 
     async def apply(self, setup: Setup, level: Level, fraction: float | None) -> list[dict]:
         if level == Level.OFF:
@@ -310,6 +324,14 @@ def curve_effect(store: Store, setup: Setup, now: int, days: int = 60) -> dict |
         "hours": len(hours),
         "ok": bool(beta[2] >= 0.15),
     }
+
+
+def room_deficit(temp: dict, target: dict, floor: float, since: int = 0) -> float | None:
+    """Hur mycket kallare än termostatens börvärde rummet varit i snitt
+    (timmedel). Börvärdet räknas högst till rummets nedre gräns: när hemopt
+    förvärmer är väntan på värmen inget underskott."""
+    gaps = [min(target[h], floor) - temp[h] for h in temp if h in target and h >= since]
+    return float(np.mean(np.maximum(gaps, 0))) if gaps else None
 
 
 def curve_effect_for(store: Store, setup: Setup) -> dict | None:
