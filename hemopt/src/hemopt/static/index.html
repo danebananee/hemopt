@@ -1,309 +1,85 @@
 <!doctype html>
 <html lang="sv">
-  <head>
-    <meta charset="utf-8" />
-    <base href="./" />
-    <meta name="viewport" content="width=device-width, initial-scale=1" />
-    <title>hemopt · Kostnadsoptimering</title>
-    <link rel="stylesheet" href="static/styles.css" />
-    <link
-      rel="icon"
-      href="data:image/svg+xml,<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'><rect width='32' height='32' rx='7' fill='%232f6fab'/><path d='M9 22c3-9 11-9 14 0' stroke='white' stroke-width='3' fill='none' stroke-linecap='round'/></svg>"
-    />
-  </head>
-  <body>
-    <header class="masthead">
-      <div class="masthead-row">
-        <div class="brand">
-          <span class="brand-mark" aria-hidden="true"></span>
-          <div>
-            <h1>Hemmets el och värme</h1>
-            <p class="brand-sub" id="brand-sub">Värme och varmvatten när elen är billig</p>
-          </div>
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Kostnadsoptimering</title>
+  <link rel="stylesheet" href="static/styles.css">
+</head>
+<body>
+  <header class="top">
+    <div class="brand">
+      <span class="logo" aria-hidden="true"></span>
+      <span>Kostnadsoptimering</span>
+    </div>
+    <nav class="tabs" role="tablist">
+      <button role="tab" data-tab="home" aria-selected="true">Hem</button>
+      <button role="tab" data-tab="rooms">Rum</button>
+      <button role="tab" data-tab="settings">Inställningar</button>
+    </nav>
+  </header>
+
+  <main>
+    <section id="home" class="view">
+      <div id="notice"></div>
+
+      <article class="hero card">
+        <p class="eyebrow" id="hero-label">Sparat denna månad</p>
+        <p class="big" id="hero-value">–</p>
+        <p class="muted" id="hero-sub"></p>
+        <div class="now" id="now"></div>
+      </article>
+
+      <h2>Välj nivå</h2>
+      <p class="hint">Den nivå du inte kör räknas fram i bakgrunden, så du ser vad den hade kostat.</p>
+      <div class="levels" id="levels"></div>
+
+      <h2>Kommande dygn</h2>
+      <article class="card chart-card">
+        <svg id="chart" viewBox="0 0 640 220" role="img" aria-label="Elpris och planerad innetemperatur"></svg>
+        <div class="legend">
+          <span><i class="sw sw-cheap"></i>Billig el</span>
+          <span><i class="sw sw-dear"></i>Dyr el</span>
+          <span><i class="sw sw-line"></i>Planerad innetemperatur</span>
         </div>
-        <label class="switch" title="Låt hemopt ställa termostaterna">
-          <input type="checkbox" id="control-toggle" />
-          <span class="switch-track" aria-hidden="true"><span class="switch-thumb"></span></span>
-          <span class="switch-text">
-            <strong id="control-label">Styr värmen</strong>
-            <small id="control-hint">Av – hemopt räknar bara</small>
-          </span>
-        </label>
-      </div>
-      <nav class="tabs" id="tab-nav" aria-label="Vyer">
-        <button type="button" class="tab" data-tab="home" aria-selected="true">Hem</button>
-        <button type="button" class="tab" data-tab="money" aria-selected="false">Pengar</button>
-        <button type="button" class="tab" data-tab="settings" aria-selected="false">Inställningar</button>
-      </nav>
-    </header>
+      </article>
 
-    <main>
-      <!-- Hem --------------------------------------------------------------->
-      <section class="view" data-tab="home">
-        <div class="hero">
-          <p class="hero-line" id="summary-line">Läser in…</p>
-          <p class="hero-sub" id="summary-sub"></p>
-        </div>
+      <div id="tips"></div>
 
-        <article class="panel attention" id="attention-card" hidden>
-          <h2>Behöver din uppmärksamhet</h2>
-          <ul class="attention-list" id="attention-list"></ul>
-        </article>
+      <details class="card events">
+        <summary>Vad hemopt har gjort</summary>
+        <ul id="events"></ul>
+      </details>
+    </section>
 
-        <article class="panel welcome" id="welcome-card" hidden>
-          <h2>Välkommen</h2>
-          <p>
-            hemopt behöver veta vilka rum, givare och apparater huset har. Guiden hittar det mesta
-            själv i Home Assistant – du bekräftar bara.
-          </p>
-          <button type="button" class="btn" id="welcome-btn">Kom igång</button>
-        </article>
+    <section id="rooms" class="view" hidden>
+      <p class="hint">Ställ in vilken temperatur du vill ha och hur mycket rummet får variera.
+        Mer flexibilitet ger större besparing.</p>
+      <div id="room-list" class="room-list"></div>
+    </section>
 
-        <div class="tiles" id="figures" aria-label="Läget just nu"></div>
+    <section id="settings" class="view" hidden>
+      <div id="setup"></div>
+    </section>
+  </main>
 
-        <article class="panel">
-          <header class="panel-head">
-            <div>
-              <h2>Rummen</h2>
-              <p class="muted">Tryck på ett rum för att ändra hur varmt det ska vara.</p>
-            </div>
-          </header>
-          <div id="rooms"></div>
-        </article>
+  <template id="tpl-level">
+    <button class="level card" type="button">
+      <span class="level-head">
+        <span class="radio" aria-hidden="true"></span>
+        <span class="level-name"></span>
+        <span class="badge"></span>
+      </span>
+      <span class="level-desc"></span>
+      <span class="level-figs">
+        <span><b class="cost"></b><small>senaste 30 dygnen</small></span>
+        <span><b class="diff"></b><small>mot ingen styrning</small></span>
+        <span><b class="kwh"></b><small>till värme</small></span>
+      </span>
+      <span class="level-note"></span>
+    </button>
+  </template>
 
-        <article class="panel">
-          <header class="panel-head">
-            <div>
-              <h2>Elpriset och planen</h2>
-              <p class="muted" id="horizon-sub">När elen är billig och när värmepumpen planeras gå</p>
-            </div>
-            <div class="legend" id="horizon-legend">
-              <span><i class="sw sw-cheap"></i>Billigt</span>
-              <span><i class="sw sw-mid"></i>Normalt</span>
-              <span><i class="sw sw-dear"></i>Dyrt</span>
-              <span><i class="sw sw-line"></i>Elpris</span>
-            </div>
-          </header>
-          <div class="chart" id="horizon-chart"></div>
-          <ul class="notes" id="plan-notes"></ul>
-        </article>
-
-        <div class="split">
-          <article class="panel" id="curve-card">
-            <header class="panel-head">
-              <div>
-                <h2>Värmepumpen</h2>
-                <p class="muted">Hur varmt vatten den skickar till golvet. Lagom räcker – för varmt kostar el i onödan.</p>
-              </div>
-              <button type="button" class="btn ghost small" id="curve-btn">Kolla igen</button>
-            </header>
-            <div id="curve-body"><p class="empty">Hämtar…</p></div>
-          </article>
-
-          <article class="panel" id="stove-card">
-            <header class="panel-head">
-              <div>
-                <h2 id="stove-title">Braskamin</h2>
-                <p class="muted" id="stove-sub">hemopt känner själv av när brasan brinner.</p>
-              </div>
-            </header>
-            <div id="stove-body"><p class="empty">Hämtar…</p></div>
-          </article>
-        </div>
-
-        <div class="split">
-          <article class="panel">
-            <header class="panel-head">
-              <div>
-                <h2>Just nu</h2>
-                <p class="muted" id="actions-sub">Det hemopt gör med värmen och varmvattnet</p>
-              </div>
-            </header>
-            <ol class="timeline" id="model-body"><li class="empty">Väntar på första planen…</li></ol>
-          </article>
-
-          <article class="panel">
-            <header class="panel-head">
-              <div>
-                <h2>Varmvatten</h2>
-                <p class="muted" id="dhw-sub">—</p>
-              </div>
-            </header>
-            <div class="chart small" id="dhw-chart"></div>
-          </article>
-        </div>
-
-        <article class="panel" id="storage-card" hidden>
-          <header class="panel-head">
-            <div>
-              <h2>Batteri och elbil</h2>
-              <p class="muted" id="storage-sub">När de laddas och när de hjälper huset</p>
-            </div>
-            <div class="legend">
-              <span><i class="sw sw-good"></i>Laddar</span>
-              <span><i class="sw sw-heat"></i>Ger ström till huset</span>
-              <span><i class="sw sw-line"></i>Laddnivå</span>
-            </div>
-          </header>
-          <div id="storage-body"></div>
-        </article>
-
-        <article class="panel alert" id="error-card" hidden>
-          <header class="panel-head"><h2>Senaste fel</h2></header>
-          <ul class="errors" id="errors"></ul>
-        </article>
-      </section>
-
-      <!-- Pengar ------------------------------------------------------------>
-      <section class="view" data-tab="money" hidden>
-        <article class="panel">
-          <header class="panel-head">
-            <div>
-              <h2>Vad hade du sparat?</h2>
-              <p class="muted" id="savings-sub">
-                Vad huset hade kostat med kvartspris och hemopts styrning, jämfört med ditt avtal i dag.
-              </p>
-            </div>
-            <div class="segmented" id="savings-period" role="group" aria-label="Period">
-              <button type="button" data-days="7">7 dagar</button>
-              <button type="button" data-days="30" aria-pressed="true">30 dagar</button>
-              <button type="button" data-days="90">90 dagar</button>
-              <button type="button" data-days="365">1 år</button>
-            </div>
-          </header>
-          <div id="savings-ladder" class="ladder"></div>
-          <div class="chart" id="savings-chart"></div>
-          <div id="savings-comfort" class="comfort-check"></div>
-          <ul class="notes" id="savings-notes"></ul>
-        </article>
-
-        <div class="split">
-          <article class="panel">
-            <header class="panel-head">
-              <div>
-                <h2>Elavtal</h2>
-                <p class="muted" id="advice-sub">Vad din förbrukning hade kostat med andra avtal.</p>
-              </div>
-              <button type="button" class="btn ghost small" id="advice-btn">Räkna om</button>
-            </header>
-            <div id="advice-body"><p class="empty">Hämtar…</p></div>
-          </article>
-
-          <article class="panel" id="fuse-card">
-            <header class="panel-head">
-              <div>
-                <h2>Huvudsäkring</h2>
-                <p class="muted">Räcker säkringen, eller kan den bli mindre och billigare?</p>
-              </div>
-              <button type="button" class="btn ghost small" id="fuse-btn">Räkna om</button>
-            </header>
-            <div id="fuse-body"><p class="empty">Hämtar…</p></div>
-          </article>
-        </div>
-
-        <article class="panel">
-          <header class="panel-head">
-            <div>
-              <h2>Elpris</h2>
-              <p class="muted" id="price-sub">Pris per kvart med påslag, skatt och moms</p>
-            </div>
-            <div class="segmented" id="price-period" role="group" aria-label="Period">
-              <button type="button" data-back="0" aria-pressed="true">Idag och imorgon</button>
-              <button type="button" data-back="6">Veckan</button>
-              <button type="button" data-back="29">30 dagar</button>
-            </div>
-          </header>
-          <div class="chart" id="price-chart"></div>
-        </article>
-
-        <article class="panel">
-          <header class="panel-head">
-            <div>
-              <h2>Förbrukning</h2>
-              <p class="muted" id="history-sub">Hela husets uppmätta förbrukning</p>
-            </div>
-            <div class="segmented" id="history-period" role="group" aria-label="Period">
-              <button type="button" data-days="2" data-res="hour" aria-pressed="true">2 dygn</button>
-              <button type="button" data-days="14" data-res="day">14 dagar</button>
-              <button type="button" data-days="90" data-res="week">90 dagar</button>
-              <button type="button" data-days="366" data-res="month">1 år</button>
-            </div>
-          </header>
-          <div class="chart" id="history-chart"></div>
-          <dl class="facts" id="history-facts"></dl>
-        </article>
-
-        <article class="panel">
-          <header class="panel-head">
-            <div>
-              <h2>Effektavgift</h2>
-              <p class="muted" id="peak-sub">—</p>
-            </div>
-          </header>
-          <div id="peak-body"></div>
-        </article>
-      </section>
-
-      <!-- Inställningar ----------------------------------------------------->
-      <section class="view" data-tab="settings" hidden>
-        <article class="panel">
-          <header class="panel-head">
-            <div>
-              <h2>Fungerar allt?</h2>
-              <p class="muted">Det hemopt läser och styr, och om det fungerar just nu.</p>
-            </div>
-            <div class="row-actions">
-              <button type="button" class="btn ghost small" id="replan-btn">Räkna om planen</button>
-              <button type="button" class="btn ghost small" id="train-btn">Lär om rummen</button>
-            </div>
-          </header>
-          <ul class="checklist" id="systems-body"></ul>
-        </article>
-
-        <article class="panel">
-          <header class="panel-head">
-            <div>
-              <h2>Det hemopt vet om huset</h2>
-              <p class="muted">
-                hemopt har letat i Home Assistant och fyllt i det den hittat. Kontrollera, ändra om
-                något är fel och spara.
-              </p>
-            </div>
-          </header>
-          <ul class="checklist" id="setup-checklist"></ul>
-        </article>
-        <form id="setup-form" class="setup" autocomplete="off"></form>
-
-        <div class="split">
-          <article class="panel" id="meter-card">
-            <header class="panel-head">
-              <div>
-                <h2>Elmätare</h2>
-                <p class="muted" id="meter-sub">Hela husets effekt, för förbrukning, effekttoppar och besparing.</p>
-              </div>
-            </header>
-            <div id="meter-body"><p class="empty">Letar efter elmätare…</p></div>
-          </article>
-
-          <article class="panel">
-            <header class="panel-head">
-              <div>
-                <h2>Effektavgift</h2>
-                <p class="muted">Ändras under tilläggets Konfiguration.</p>
-              </div>
-            </header>
-            <dl class="facts" id="peak-settings"></dl>
-          </article>
-        </div>
-      </section>
-    </main>
-
-    <footer class="foot">
-      <span id="footer-status">—</span>
-      <span>Spotpris från elprisetjustnu.se</span>
-    </footer>
-
-    <div class="tooltip" id="tooltip" role="status" hidden></div>
-    <script src="static/app.js"></script>
-  </body>
+  <script src="static/app.js"></script>
+</body>
 </html>

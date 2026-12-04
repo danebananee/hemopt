@@ -1,0 +1,138 @@
+"""Översätter vald nivå och plan till börvärden i Home Assistant.
+
+* Nivå 1 rör ingenting. Vid byte till nivå 1 återställs termostaterna till
+  de värden de hade innan hemopt började styra.
+* Nivå 2 håller varje rum på den lägsta temperatur användaren godkänt.
+* Nivå 3 följer planen: varmare inom bandet när elen är billig, svalare
+  när den är dyr. Rum utan flexibilitet hålls på önskad temperatur.
+
+Värmekurvan justeras högst en gång per dygn, i små steg och inom en ram
+kring utgångsläget, och bara på nivå 2 och 3.
+"""
+
+from __future__ import annotations
+
+import logging
+import time
+from dataclasses import dataclass
+
+from .config import Level, Room, Setup
+from .ha import HomeAssistant
+from .simulate import Band
+from .store import Store
+
+_LOGGER = logging.getLogger(__name__)
+
+
+def snap(value: float, step: float = 0.5) -> float:
+    return round(value / step) * step
+
+
+def room_setpoint(room: Room, level: Level, fraction: float | None) -> float:
+    lo, hi = room.band
+    if level == Level.ENERGY or fraction is None:
+        return snap(lo)
+    return snap(lo + max(0.0, min(1.0, fraction)) * (hi - lo))
+
+
+@dataclass
+class Controller:
+    ha: HomeAssistant
+    store: Store
+
+    async def _write(self, entity: str, current: float | None, value: float, reason: str) -> bool:
+        if current is not None and abs(current - value) < 0.05:
+            return False
+        await self.ha.set_temperature(entity, value)
+        self.store.log_write(int(time.time()), entity, current, value, reason)
+        _LOGGER.info("%s: %s -> %s (%s)", entity, current, value, reason)
+        return True
+
+    async def capture_baseline(self, setup: Setup) -> dict[str, float]:
+        """Spara termostaternas egna värden innan hemopt tar över."""
+        base = self.store.get("baseline", {}) or {}
+        for r in setup.active_rooms:
+            if r.key in base:
+                continue
+            s = await self.ha.state(r.climate_entity)
+            t = (s or {}).get("attributes", {}).get("temperature")
+            if t is not None:
+                base[r.key] = float(t)
+        self.store.put("baseline", base)
+        return base
+
+    async def restore_baseline(self, setup: Setup) -> None:
+        base = self.store.get("baseline", {}) or {}
+        for r in setup.active_rooms:
+            if r.key in base:
+                s = await self.ha.state(r.climate_entity)
+                cur = (s or {}).get("attributes", {}).get("temperature")
+                await self._write(r.climate_entity, cur, base[r.key], "nivå 1: återställd")
+        curve = self.store.get("curve", {}) or {}
+        ent = setup.heat_pump.curve_entity
+        if ent and "reference" in curve:
+            s = await self.ha.state(ent)
+            cur = (s or {}).get("attributes", {}).get("temperature")
+            await self._write(ent, cur, curve["reference"], "nivå 1: kurvan återställd")
+            curve["offset"] = 0.0
+            self.store.put("curve", curve)
+
+    async def apply(self, setup: Setup, level: Level, fraction: float | None) -> list[dict]:
+        if level == Level.OFF:
+            return []
+        changes = []
+        for r in setup.active_rooms:
+            target = room_setpoint(r, level, fraction)
+            s = await self.ha.state(r.climate_entity)
+            if not s or s.get("state") in ("unavailable", "unknown"):
+                continue
+            cur = s.get("attributes", {}).get("temperature")
+            why = "spara energi" if level == Level.ENERGY else "spara pengar"
+            if await self._write(r.climate_entity, cur, target, why):
+                changes.append({"room": r.name, "from": cur, "to": target})
+        return changes
+
+    async def adjust_curve(
+        self, setup: Setup, level: Level, deficit: float, surplus_share: float
+    ) -> str | None:
+        """Sänk kurvan när alla rum når sitt börvärde med marginal, höj när
+        något rum inte når det. ``deficit``: största genomsnittliga underskott
+        (°C) senaste dygnet. ``surplus_share``: andel av tiden termostaterna
+        stod stängda."""
+        ent, hp = setup.heat_pump.curve_entity, setup.heat_pump
+        if level == Level.OFF or not ent:
+            return None
+        curve = self.store.get("curve", {}) or {}
+        today = time.strftime("%Y-%m-%d")
+        if curve.get("last_day") == today:
+            return None
+        s = await self.ha.state(ent)
+        cur = (s or {}).get("attributes", {}).get("temperature")
+        if cur is None:
+            return None
+        curve.setdefault("reference", float(cur))
+        ref = curve["reference"]
+        step = hp.curve_max_step
+        if deficit > 0.4:
+            new = min(cur + step, ref + hp.curve_max_total)
+            why = "något rum når inte sin temperatur"
+        elif deficit < 0.15 and surplus_share > 0.35:
+            new = max(cur - step, ref - hp.curve_max_total)
+            why = "alla rum når sin temperatur med marginal"
+        else:
+            new = cur
+            why = ""
+        curve["last_day"] = today
+        self.store.put("curve", curve)
+        if abs(new - cur) >= 0.05:
+            await self._write(ent, cur, round(new, 1), f"värmekurva: {why}")
+            return f"{'Höjde' if new > cur else 'Sänkte'} värmekurvan {abs(new - cur):.1f} grader: {why}."
+        return None
+
+
+def plan_fraction(temps: list[float], band: Band, ahead: int = 4) -> float | None:
+    """Var i bandet planen vill ha huset om en timme (0 = nedre, 1 = övre)."""
+    if not temps or band.hi - band.lo < 0.05:
+        return None
+    t = temps[min(ahead, len(temps) - 1)]
+    return (t - band.lo) / (band.hi - band.lo)
