@@ -18,6 +18,7 @@ from pydantic import BaseModel
 from . import __version__
 from .config import FLEX_NAMES, LEVEL_NAMES, Level, Runtime, Setup
 from .engine import Engine
+from .model import MODEL_VERSION
 
 _LOGGER = logging.getLogger(__name__)
 STATIC = Path(__file__).parent / "static"
@@ -42,16 +43,20 @@ def create_app(runtime: Runtime | None = None) -> FastAPI:
         engine = Engine(rt)
         app.state.engine = engine
         hp = engine.setup.heat_pump
-        if engine.store.get("migrated_from_0x") and (
-            not hp.heating_kwh_entities
-            or "setpoint" not in (hp.hot_water_temp_entity or "")
-            or not engine.store.get("ext_discovered")
+        if (engine.setup.done or engine.store.get("migrated_from_0x")) and (
+            not hp.heating_kwh_entities or not engine.store.get("v12_discovered")
         ):
             try:
                 engine.ensure_hp_from_discovery(await engine.discover())
-                engine.store.put("ext_discovered", True)
+                engine.store.put("v12_discovered", True)
             except Exception:  # noqa: BLE001
                 _LOGGER.exception("kunde inte söka värmepumpens mätare")
+        if engine.store.get("model_version") != MODEL_VERSION:
+            # Ny beräkningsmodell: träna om och bokför om all historik.
+            engine.model.fitted_at = 0
+            engine.store.put("ledger_rebuild", True)
+            engine.store.put("ledger_day", None)
+            engine.store.put("model_version", MODEL_VERSION)
         await engine.start()
         yield
         await engine.stop()
@@ -115,6 +120,8 @@ def create_app(runtime: Runtime | None = None) -> FastAPI:
                 "tau_h": round(e.model.tau_h),
                 "per_degree": round(e.model.per_degree * 100),
                 "cop": e.model.cop_heat and round(e.model.cop_heat, 2),
+                # False när kurvjusteringen bevisligen inte påverkar framledningen
+                "curve_ok": (e.store.get("curve_effect") or {}).get("ok"),
             },
         }
 

@@ -60,6 +60,17 @@ class HomeAssistant:
         else:
             raise ValueError(f"kan inte styra {entity_id}")
 
+    async def history(
+        self, entity_ids: list[str], start: datetime, end: datetime
+    ) -> list[list[dict[str, Any]]]:
+        r = await self._http.get(
+            f"/api/history/period/{start.isoformat()}",
+            params={"filter_entity_id": ",".join(entity_ids), "end_time": end.isoformat()},
+            timeout=120,
+        )
+        r.raise_for_status()
+        return r.json()
+
     async def set_flag(self, entity_id: str, on: bool) -> None:
         """Slå på/av en EXT-ingång: H66 visar dem som climate med 0/1."""
         domain = entity_id.split(".", 1)[0]

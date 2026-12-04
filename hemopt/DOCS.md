@@ -19,11 +19,17 @@ i panelen i sidomenyn. Inget behöver skrivas i YAML.
 | --- | --- |
 | **1. Ingen styrning** | Termostaterna står där du själv ställt dem. |
 | **2. Spara energi** | Rummen hålls på den lägsta temperatur du godkänt, och värmekurvan sänks så långt det går. |
-| **3. Spara pengar** | Värmer när elen är billig och låter huset svalna lite när den är dyr. Kräver kvarts- eller timpris. Kan dra fler kWh men ska bli billigare. |
+| **3. Spara pengar** | Värmer när elen är billig och pausar värmen när den är dyr. Kräver kvarts- eller timpris. Kan dra fler kWh men ska bli billigare. |
 
 Den nivå du kör mäts. De andra räknas fram varje dygn med samma väder och samma
-förbrukning, så jämförelsen blir rättvis. När du går tillbaka till nivå 1 återställs
-termostaterna och värmekurvan till där de stod innan.
+förbrukning, så jämförelsen blir rättvis. Nivå 3 räknas alltid med kvartspris,
+så du ser om ett byte av elavtal lönar sig. När du går tillbaka till nivå 1
+återställs termostaterna och värmekurvan till där de stod innan.
+
+hemopt lär sig hur varje rum svarar. Ett rum som värmer hela tiden utan att nå
+sin temperatur, eller som aldrig värmer men ändå är för varmt, räknas inte med
+i besparingen: där gör ett ändrat börvärde ingen skillnad. Sådana rum visas som
+ett tips.
 
 ## Vad som behövs
 
@@ -41,18 +47,21 @@ via Husdatas EXT-kabel till H66, kan nivå 3 använda den:
 
 * **Blockerar varmvatten**: varmvattnet värms inte under dyra timmar utan
   direkt efteråt. Högst tre timmar i sträck.
-* **Blockerar värme**: kompressorn pausas under en dyr topp när huset har
-  marginal. Högst två timmar i sträck.
+* **Blockerar värme**: värmen pausas under en dyr topp när huset har
+  marginal och tas igen efteråt. Högst två timmar i sträck. Går tillsatsen
+  (elpatronen) in efter en paus, halveras pauserna.
 
 Ställ först in vad ingången gör i värmepumpen (IVT Rego 1000: servicemeny 8,
 Extern ingång 1/2). Välj sedan samma under **Inställningar → Värmepump**.
-Ingångarna släpps alltid på nivå 1 och när tillägget stoppas.
+Ingångarna släpps alltid på nivå 1 och när tillägget stoppas. Med dygnspris
+används de inte, eftersom priset då är detsamma hela dygnet.
 
 ## Säkerhet
 
 * Rummen hålls alltid inom det band du valt under **Rum**.
 * Värmekurvan ändras högst en gång per dygn, i små steg och inom ±3 grader från
-  utgångsläget.
+  utgångsläget. Den sänks aldrig när något rum redan är för kallt, och lämnas
+  orörd om hemopt ser att den inte påverkar framledningen.
 * Allt hemopt skrivit till Home Assistant syns under **Vad hemopt har gjort**.
 
 ## Uppgradering från 0.x

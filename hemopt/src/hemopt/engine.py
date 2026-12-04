@@ -12,15 +12,26 @@ import numpy as np
 
 from . import ledger, prices
 from .config import LEVEL_NAMES, ExtPort, Level, Runtime, Setup, migrate_profile
-from .control import Controller, apply_ext, plan_fraction
+from .control import Controller, apply_ext, curve_effect, plan_fraction
 from .discovery import discover
 from .ha import HomeAssistant, as_float, power_kw
 from .model import HouseModel, fit
+from .rooms import RoomStat, history_to_samples, room_stats
 from .simulate import house_band, plan_heat
 from .store import Store
 
 _LOGGER = logging.getLogger(__name__)
 Q = 900
+
+
+def _dec(x: float) -> str:
+    return f"{x:.1f}".replace(".", ",")
+
+
+def _kr(x: float) -> str:
+    return f"{x:,.0f} kr".replace(",", " ")
+
+
 HORIZON = 36 * 4
 
 
@@ -38,6 +49,7 @@ class Engine:
         self.events: list[dict[str, Any]] = []
         self._tasks: list[asyncio.Task] = []
         self._ext_tip: tuple[float, float, int] = (0.0, 0.0, 0)
+        self.stats: dict[str, RoomStat] = {}
 
     # --- inställningar -------------------------------------------------------
     def _load_setup(self) -> Setup:
@@ -90,7 +102,6 @@ class Engine:
                 Level.OFF,
                 np.zeros(0),
                 -1,
-                0.0,
                 None,
                 house_band(self.setup),
                 release=True,
@@ -140,6 +151,8 @@ class Engine:
             s.outdoor_entity,
             s.heat_pump.curve_entity,
             s.heat_pump.hot_water_temp_entity,
+            s.heat_pump.forward_setpoint_entity,
+            s.heat_pump.aux_entity,
         ]
         for r in s.active_rooms:
             ents += [r.temperature_entity, r.climate_entity]
@@ -193,6 +206,11 @@ class Engine:
             self.store.put("legacy_prices_imported", True)
             _LOGGER.info("importerade %d spotpriser från hemopt 0.x", n)
         await prices.refresh(self.store, self.setup.price.area, days_back=3)
+        await self._backfill_safe()
+        self.stats = room_stats(self.store, self.setup, int(time.time()))
+        if self.store.get("curve_effect_day") != date.today().isoformat():
+            self.store.put("curve_effect", curve_effect(self.store, self.setup, int(time.time())))
+            self.store.put("curve_effect_day", date.today().isoformat())
         if await self.sync_heat_pump() > 48:
             # Mycket ny värmepumpsdata (första hämtningen): räkna om allt.
             self.model.fitted_at = 0
@@ -216,6 +234,30 @@ class Engine:
             _LOGGER.info("bokförde %d dygn", n)
         if datetime.now().hour >= 11:
             await self.curve_step()
+
+    async def backfill_rooms(self) -> None:
+        """Första gången: hämta termostaternas senaste vecka från Home
+        Assistant, så att rumsmodellen fungerar direkt."""
+        rooms = self.setup.active_rooms
+        if not rooms or self.store.get("rooms_backfilled"):
+            return
+        row = self.store.query("SELECT MIN(ts) AS t FROM samples WHERE entity_id LIKE '%:heating'")
+        until = (row[0]["t"] if row and row[0]["t"] else None) or int(time.time())
+        hist = await self.ha.history(
+            [r.climate_entity for r in rooms],
+            datetime.fromtimestamp(until - 8 * 86400).astimezone(),
+            datetime.fromtimestamp(until).astimezone(),
+        )
+        rows = history_to_samples(hist, until)
+        self.store.add_samples(rows)
+        self.store.put("rooms_backfilled", True)
+        _LOGGER.info("hämtade termostathistorik: %d punkter", len(rows))
+
+    async def _backfill_safe(self) -> None:
+        try:
+            await self.backfill_rooms()
+        except Exception as exc:  # noqa: BLE001 – försöks igen nästa timme
+            _LOGGER.warning("kunde inte hämta termostathistorik: %s", exc)
 
     async def sync_heat_pump(self) -> int:
         hp = self.setup.heat_pump
@@ -255,9 +297,20 @@ class Engine:
     async def curve_step(self) -> None:
         if self.level == Level.OFF or not self.setup.heat_pump.curve_entity:
             return
+        effect = self.store.get("curve_effect")
+        if effect and not effect.get("ok"):
+            # Kurvjusteringen påverkar inte framledningen i den här värmepumpen.
+            await self.control.restore_curve(self.setup, "värmekurvan påverkar inte framledningen")
+            return
         now = int(time.time())
         deficits, idle = [], []
+        starving = False
         for r in self.setup.active_rooms:
+            # Rum som alltid värmer eller aldrig värmer säger inget om kurvan,
+            # men ett rum som redan är för kallt får inte bli kallare.
+            if (st := self.stats.get(r.key)) and st.mode in ("full", "av"):
+                starving |= st.mode == "full" and (st.temp or 0) < (st.target or 0) - 0.5
+                continue
             ent = r.temperature_entity or f"{r.climate_entity}:current"
             temp = self.store.hourly_means([ent], now - 86400, now)[ent]
             tgt = self.store.hourly_means([f"{r.climate_entity}:target"], now - 86400, now)
@@ -272,7 +325,11 @@ class Engine:
         if not deficits:
             return
         msg = await self.control.adjust_curve(
-            self.setup, self.level, max(deficits), float(np.mean(idle)) if idle else 0.0
+            self.setup,
+            self.level,
+            max(deficits),
+            float(np.mean(idle)) if idle else 0.0,
+            allow_lower=not starving,
         )
         if msg:
             self.event(msg)
@@ -321,14 +378,23 @@ class Engine:
             return
         t_out = await self.forecast_out(start)
         baseline = self.store.get("baseline", {}) or {}
-        band = house_band(self.setup, baseline)
+        band = house_band(self.setup, baseline, self.stats)
         t_in = self.current_indoor() or band.target
         cost = np.array([prices.unit_price(p, self.setup.price) for p in spot])
+        times = [start + i * Q for i in range(len(spot))]
+        # Planen följer det pris hushållet faktiskt betalar. Med dygnspris
+        # flyttas värme bara mellan dygn med olika pris.
+        own = np.array(
+            [
+                prices.unit_price(p, self.setup.price)
+                for p in prices.contract_prices(spot, times, self.setup.price.contract)
+            ]
+        )
         power, temps = await asyncio.to_thread(
             plan_heat,
             self.model,
             t_out,
-            cost,
+            own,
             min(max(t_in, band.lo), band.hi),
             band,
             self.setup.heat_pump.max_kw,
@@ -347,14 +413,19 @@ class Engine:
         level = self.level
         day_start, _ = ledger.day_bounds(date.today())
         day_spot, _ = prices.quarter_series(self.store, day_start, 96)
-        day_prices = np.array([prices.unit_price(p, self.setup.price) for p in day_spot])
+        day_times = [day_start + i * Q for i in range(96)]
+        day_prices = np.array(
+            [
+                prices.unit_price(p, self.setup.price)
+                for p in prices.contract_prices(day_spot, day_times, self.setup.price.contract)
+            ]
+        )
         for text in await apply_ext(
             self.control,
             self.setup,
             level,
             day_prices,
             (start - day_start) // Q,
-            float(power[0]),
             self.current_indoor(),
             band,
         ):
@@ -397,59 +468,97 @@ class Engine:
         ]
         return {"levels": levels, "daily": daily}
 
+    def avg_price(self, days: int = 30) -> float:
+        """Snittpris per kWh med avgifter, senaste dygnen."""
+        now = int(time.time())
+        spot = list(self.store.prices(now - days * 86400, now).values())
+        if not spot:
+            return 2.0
+        return prices.unit_price(float(np.mean(spot)), self.setup.price)
+
+    def hot_water_max(self, entity: str, days: int = 7) -> float | None:
+        """Hur varmt varmvattnet brukar bli: median av dygnens högsta värde."""
+        now = int(time.time())
+        rows = self.store.query(
+            "SELECT ts/86400 AS d, MAX(value) AS v FROM samples WHERE entity_id = ? AND ts >= ? GROUP BY d",
+            (entity, now - days * 86400),
+        )
+        vals = [r["v"] for r in rows if r["v"] is not None]
+        return float(np.median(vals)) if len(vals) >= 3 else None
+
     def tips(self) -> list[dict[str, str]]:
-        out = []
-        m, s = self.model, self.setup
-        hw = s.heat_pump.hot_water_temp_entity
-        if hw and m.dhw_kwh_day > 1:
-            last = self.store.latest(hw)
-            if last and last[1] > 56:
-                # Ungefär 1,5 % bättre verkningsgrad per grad lägre varmvatten,
-                # räknat mot 2 kr/kWh i årssnitt.
-                share = min((last[1] - 55) * 0.015, 0.25)
-                save = m.dhw_kwh_day * share * 365 * 2.0
-                out.append(
-                    {
-                        "title": "Sänk varmvattnet",
-                        "text": f"Varmvattnet håller {last[1]:.0f} °C. 52–55 °C räcker i de flesta hem "
-                        f"och sparar runt {save:,.0f} kr om året.".replace(",", " "),
-                    }
+        """Råd med störst värde först. Rum med för lite värme går före allt
+        annat, sedan efter hur många kronor om året de är värda."""
+        m, s, stats = self.model, self.setup, self.stats
+        price = self.avg_price()
+        out: list[tuple[float, str, str]] = []
+
+        def dev(r) -> float:
+            return stats[r.key].temp - stats[r.key].target
+
+        cold = [
+            r for r in s.active_rooms if (st := stats.get(r.key)) and st.mode == "full" and dev(r) <= -0.5
+        ]
+        warm = [r for r in s.active_rooms if (st := stats.get(r.key)) and st.mode == "av" and dev(r) >= 1.0]
+        if cold:
+            c = min(cold, key=dev)
+            cs = stats[c.key]
+            text = f"Den värmer hela tiden men håller bara {_dec(cs.temp)}° mot önskade {_dec(cs.target)}°."
+            if warm:
+                w = max(warm, key=dev)
+                text += (
+                    f" {w.name} är samtidigt {_dec(dev(w))}° för varmt utan att värma."
+                    " Kontrollera att termostaterna styr rätt slingor i golvvärmefördelaren."
                 )
+            else:
+                text += " Slingan får för lite flöde. Kontrollera injusteringen i golvvärmefördelaren."
+            out.append((1e9, f"{c.name} får för lite värme", text))
+
+        hw = s.heat_pump.hot_water_temp_entity
+        if hw and m.dhw_kwh_day > 1 and (tmax := self.hot_water_max(hw)) and tmax >= 56:
+            # Ungefär 1,5 % mindre el per grad lägre varmvatten.
+            save = m.dhw_kwh_day * min((tmax - 55) * 0.015, 0.25) * 365 * price
+            if save >= 100:
+                text = (
+                    f"Varmvattnet värms till {tmax:.0f} °C. 55 °C räcker i de flesta hem "
+                    f"och sparar runt {_kr(save)} om året."
+                )
+                out.append((save, "Sänk varmvattnet", text))
+
+        styrda = [st.duty for st in stats.values() if st.mode == "styrd" and st.duty is not None]
+        l1 = self.summary()["levels"][1]
+        if styrda and not cold and max(styrda) < 0.6 and l1["days"] >= 7:
+            # Två grader lägre framledning, runt 2 % mindre el per grad, under ett halvår.
+            save = l1["d30_kwh"] / l1["days"] * 182 * 0.04 * price
+            text = (
+                f"Inget rum behöver värme mer än {max(styrda) * 100:.0f} % av tiden. Sänk kurvan i "
+                f"värmepumpen en eller ett par grader; det sparar runt {_kr(save)} per vinter."
+            )
+            out.append((save, "Sänk värmekurvan", text))
+
         hp = s.heat_pump
         if hp.ext_ports and not hp.ext("dhw") and hp.hot_water_kwh_entities:
             if time.time() - self._ext_tip[0] > 3600:
                 self._ext_tip = (time.time(), *ledger.dhw_shift_saving(self.store, s))
             _, save, days = self._ext_tip
             if days >= 7 and save > 5:
-                out.append(
-                    {
-                        "title": "Pausa varmvattnet när elen är dyr",
-                        "text": "Ställ en EXT-ingång på att blockera varmvatten i värmepumpen och välj "
-                        f"samma under Inställningar. På nivå 3 hade det sparat {save:.0f} kr "
-                        f"de senaste {days} dygnen.",
-                    }
+                text = (
+                    "Ställ en EXT-ingång på att blockera varmvatten i värmepumpen och välj samma under "
+                    f"Inställningar. På nivå 3 hade det sparat {_kr(save)} de senaste {days} dygnen."
                 )
-        if m.cop_heat and m.cop_heat < 2.6 and not m.default:
-            out.append(
-                {
-                    "title": "Värmepumpen arbetar tungt",
-                    "text": f"Den ger {m.cop_heat:.1f}".replace(".", ",")
-                    + " kWh värme per kWh el. Lägre framledning ger mer. Nivå 2 och 3 sänker kurvan"
-                    " stegvis så länge rummen håller temperaturen.",
-                }
-            )
+                out.append((save * 365 / days, "Pausa varmvattnet när elen är dyr", text))
+
         if s.price.contract == "daily":
             sm = self.summary()["levels"]
-            d = sm[2]["d30_cost"] - sm[3]["d30_cost"]
-            if sm[3]["days"] >= 7 and d > 0:
-                out.append(
-                    {
-                        "title": "Byt till kvartspris",
-                        "text": f"Med kvartspris och nivå 3 hade de senaste {sm[3]['days']} dygnen kostat "
-                        f"{d:.0f} kr mindre än nivå 2 med ditt dygnspris.",
-                    }
+            d, days = sm[2]["d30_cost"] - sm[3]["d30_cost"], sm[3]["days"]
+            if days >= 7 and d > 0:
+                text = (
+                    f"Med kvartspris och nivå 3 hade de senaste {days} dygnen kostat {_kr(d)} mindre "
+                    "än nivå 2 med ditt dygnspris."
                 )
-        return out[:3]
+                out.append((d * 365 / days, "Byt till kvartspris", text))
+        out.sort(key=lambda x: -x[0])
+        return [{"title": t, "text": x} for _, t, x in out[:3]]
 
     async def discover(self) -> dict[str, Any]:
         return discover(await self.ha.states())
@@ -471,9 +580,14 @@ class Engine:
         if not hp.ext_ports and sug.get("ext_ports"):
             hp.ext_ports = [ExtPort.model_validate(p) for p in sug["ext_ports"]]
             changed = True
-        sp = sug.get("hot_water_temp_entity")
-        if sp and "setpoint" not in (hp.hot_water_temp_entity or ""):
-            hp.hot_water_temp_entity = sp
+        # Varmvattnets toppgivare visar hur varmt vattnet faktiskt blir.
+        top = sug.get("hot_water_temp_entity")
+        if top and top != hp.hot_water_temp_entity and "setpoint" in (hp.hot_water_temp_entity or "setpoint"):
+            hp.hot_water_temp_entity = top
             changed = True
+        for key in ("forward_setpoint_entity", "aux_entity"):
+            if not getattr(hp, key) and sug.get(key):
+                setattr(hp, key, sug[key])
+                changed = True
         if changed:
             self.save_setup(self.setup)

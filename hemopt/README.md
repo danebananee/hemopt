@@ -6,18 +6,27 @@ användning.
 ## Så räknar den
 
 * **Husmodell** (`model.py`): energisignatur `el = k·(inne − ute) + m` och
-  husets tidskonstant, anpassade robust (Huber) mot historiken.
+  husets tidskonstant, anpassade robust (Huber) mot historiken. Signaturen
+  räknas på elmätaren (minus hushållsel och varmvatten), fördröjningen i golv
+  och element väljs ur datan.
+* **Rum** (`rooms.py`): senaste veckans andel värmetid och temperatur mot
+  börvärde avgör om ett rum följer sitt börvärde, alltid värmer (för lite
+  värme) eller aldrig värmer (värms av grannrummen). Husets komfortband räknas
+  på vad rummen faktiskt håller.
 * **Tre nivåer** (`simulate.py`): ingen styrning, minsta energi och lägsta
   kostnad. Nivå 3 planeras med dynamisk programmering över 36 timmar i
   kvartssteg, inom rummens komfortband.
 * **Bokföring** (`ledger.py`): varje dygn mäts den aktiva nivån och de andra
-  simuleras, kalibrerade mot dygnets uppmätta förbrukning. På dygn med styrning
-  räknas nivå 1 upp med värmepumpens förbättrade COP, så att kurvsänkningens
-  besparing syns.
+  simuleras, kalibrerade mot dygnets uppmätta förbrukning. Värmepumpens
+  timräknare fördelas på kvartar efter elmätarens profil; stämmer de inte med
+  elmätaren används elmätaren. Uppmätta dygn prissätts med det egna elavtalet.
+  Förbättrad COP räknas bara in när kurvan bevisligen påverkar framledningen.
 * **Styrning** (`control.py`): rummens börvärden och värmekurvans finjustering.
 * **EXT** (`ext.py`): blockering av varmvatten eller värme via värmepumpens
   externa ingång. Blocken väljs så att det uppskjutna hamnar i en billigare
-  kvart.
+  kvart. Värmepauser simuleras med husmodellen och tas igen efteråt; går
+  tillsatsen in halveras pauslängden. Styrningen planerar med det egna
+  elavtalets priser.
 
 ## Utveckling
 

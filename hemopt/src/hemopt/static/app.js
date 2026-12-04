@@ -286,7 +286,7 @@ async function renderSetup() {
           <li><span>Utetemperatur</span><span>${s.outdoor_entity || s.weather_entity || "–"}</span></li>
           <li><span>Rum</span><span>${s.rooms.filter((r) => r.enabled).length} st</span></li>
           <li><span>Värmepumpens mätare</span><span>${s.heat_pump.heating_kwh_entities.length ? '<span class="ok">Ja</span>' : "Nej, uppskattas"}</span></li>
-          <li><span>Finjustera värmekurvan</span><span>${s.heat_pump.curve_entity ? '<span class="ok">Ja</span>' : "Nej"}</span></li>
+          <li><span>Finjustera värmekurvan</span><span>${!s.heat_pump.curve_entity ? "Nej" : overview?.model?.curve_ok === false ? "Ingen effekt" : '<span class="ok">Ja</span>'}</span></li>
           ${s.heat_pump.ext_ports.map((p) => `<li><span>${p.name || p.entity}</span><span>${EXT[p.function]}</span></li>`).join("")}
         </ul>
         <div class="actions"><span></span><button class="btn primary" id="edit">Ändra</button></div>

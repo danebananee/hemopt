@@ -7,8 +7,10 @@ samma funktion väljs i hemopt. Två funktioner används, båda bara på nivå 3
 * **Varmvatten**: varmvattnet värms inte under dygnets dyraste kvartar. Det
   som annars hade värmts då värms direkt efteråt. Tanken räcker några timmar,
   så ett block är högst tre timmar.
-* **Värme**: kompressorn står still under en dyr topp när planen ändå inte
-  vill värma och huset har marginal. Högst två timmar i sträck.
+* **Värme**: kompressorn står still under en dyr topp och värmer ikapp
+  efteråt, när huset har marginal. Högst två timmar i sträck. Går
+  tillsatsen in efter en paus halveras pauslängden; efter två veckor utan
+  tillsats förlängs den igen.
 
 Att ändra ingången skriver inte till värmepumpens flashminne, så den tål
 täta byten.
@@ -83,13 +85,50 @@ def shift_dhw(dhw: np.ndarray, mask: np.ndarray) -> np.ndarray:
     return out
 
 
-def heat_block_ok(
-    planned_kw: float, max_kw: float, price_now: float, day_prices: np.ndarray, t_in: float, lo: float
-) -> bool:
-    """Blockera värmen nu? Planen vill nästan inte värma, priset hör till
-    dygnets dyraste kvartar och huset har minst 0,2 grader marginal."""
-    if not len(day_prices):
-        return False
-    return (
-        planned_kw < 0.15 * max_kw and price_now >= float(np.quantile(day_prices, 0.75)) and t_in >= lo + 0.2
-    )
+HEAT_SHARE = 16 / 96  # högst fyra timmar värmeblock per dygn
+HEAT_START = 0.1  # ett block får börja så här nära under nedre komfortgränsen
+HEAT_DIP = 0.3  # så mycket under nedre komfortgränsen huset får sjunka under ett block
+DT = 0.25
+
+
+def heat_block_mask(price: np.ndarray, max_run: int | None = None) -> np.ndarray:
+    """Kvartar då värmen pausas: dyra toppar där det lönar sig att värma
+    ikapp efteråt. Högst ``max_run`` kvartar i sträck (två timmar om inget
+    annat sägs) och fyra timmar per dygn."""
+    run = HEAT_MAX_RUN if max_run is None else max_run
+    if run < 2:
+        return np.zeros(len(price), dtype=bool)
+    return block_mask(price, share=HEAT_SHARE, max_run=run)
+
+
+def heat_block_allowed(blocking: bool, t_in: float, lo: float) -> bool:
+    """Ett block börjar bara när huset håller (nästan) nedre komfortgränsen
+    och avbryts om huset sjunker mer än ``HEAT_DIP`` under den."""
+    return t_in >= lo - (HEAT_DIP if blocking else HEAT_START)
+
+
+def run_with_heat_blocks(
+    model, t_out: np.ndarray, power: np.ndarray, t0: float, mask: np.ndarray, max_kw: float, lo: float
+) -> tuple[np.ndarray, np.ndarray]:
+    """Kör en värmeplan med värmen pausad under blocken. Efter ett block
+    värmer pumpen ikapp planens temperatur så fort den orkar. Huset är
+    svalare en stund och tappar då lite mindre värme."""
+    cap = model.tau_h * model.k
+    n = len(power)
+    plan_t = np.empty(n + 1)
+    plan_t[0] = t0
+    for i in range(n):
+        plan_t[i + 1] = plan_t[i] + DT * (power[i] - model.k * (plan_t[i] - t_out[i]) - model.m) / cap
+    out, temps = np.empty(n), np.empty(n + 1)
+    temps[0] = t = t0
+    blocking = False
+    for i in range(n):
+        if mask[i] and heat_block_allowed(blocking, t, lo):
+            p, blocking = 0.0, True
+        else:
+            blocking = False
+            p = float(np.clip(power[i] + (plan_t[i] - t) * cap, 0.0, max_kw))
+        out[i] = p
+        t = t + DT * (p - model.k * (t - t_out[i]) - model.m) / cap
+        temps[i + 1] = t
+    return out, temps

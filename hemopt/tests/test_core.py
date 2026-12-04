@@ -196,3 +196,111 @@ def test_ext_dhw_lowers_level3_cost():
     after = {r.level: r.cost for r in simulate_day(*args, *rest, dhw_actual=dhw)}
     assert after[Level.COST] < before[Level.COST]
     assert after[Level.OFF] == before[Level.OFF]
+
+
+def test_room_modes_and_temps():
+    from hemopt.rooms import RoomStat, room_temp
+
+    full = RoomStat(duty=0.97, temp=19.7, target=21.0, hours=100)
+    off = RoomStat(duty=0.0, temp=21.5, target=19.5, hours=100)
+    ctl = RoomStat(duty=0.4, temp=21.3, target=21.0, hours=100)
+    assert (full.mode, off.mode, ctl.mode) == ("full", "av", "styrd")
+    assert RoomStat(duty=0.5, temp=21.0, target=21.0, hours=10).mode == "okänd"
+    # Vid nuvarande börvärde blir det alltid den uppmätta temperaturen.
+    for st in (full, off, ctl):
+        assert room_temp(st, st.target) == pytest.approx(st.temp)
+    assert room_temp(full, 20.5) == pytest.approx(19.7)  # sänkning märks inte
+    assert room_temp(off, 19.0) == pytest.approx(21.5)  # sänkning märks inte
+    assert room_temp(ctl, 20.5) == pytest.approx(20.8)  # följer börvärdet
+
+
+def test_house_band_narrows_with_unresponsive_rooms():
+    from hemopt.rooms import RoomStat
+
+    setup = Setup(
+        rooms=[
+            Room(key="a", name="A", climate_entity="climate.a", target=21.0, flex=1),
+            Room(key="b", name="B", climate_entity="climate.b", target=21.0, flex=1),
+        ]
+    )
+    stats = {
+        "a": RoomStat(duty=0.4, temp=21.0, target=21.0, hours=100),
+        "b": RoomStat(duty=0.0, temp=22.0, target=21.0, hours=100),
+    }
+    plain, real = house_band(setup), house_band(setup, None, stats)
+    assert plain.hi - plain.lo == pytest.approx(1.0)
+    assert real.hi - real.lo == pytest.approx(0.5)
+
+
+def test_history_to_samples():
+    from hemopt.rooms import history_to_samples
+
+    t0 = int(datetime(2026, 12, 1).timestamp())
+    iso = lambda t: datetime.fromtimestamp(t).astimezone().isoformat()  # noqa: E731
+    hist = [
+        [
+            {
+                "entity_id": "climate.a",
+                "last_updated": iso(t0),
+                "attributes": {"hvac_action": "heating", "current_temperature": 20.5, "temperature": 21},
+            },
+            {
+                "entity_id": "climate.a",
+                "last_updated": iso(t0 + 1800),
+                "attributes": {"hvac_action": "idle", "current_temperature": 21.0, "temperature": 21},
+            },
+        ]
+    ]
+    rows = history_to_samples(hist, t0 + 3600)
+    heat = [v for e, _, v in rows if e == "climate.a:heating"]
+    assert len(heat) == 12 and sum(heat) == 6  # första halvtimmen värmer, andra inte
+
+
+def test_spread_hourly_follows_meter():
+    from hemopt.ledger import spread_hourly
+
+    times = np.arange(0, 3600 * 2, 900)
+    total = np.array([0.15, 0.75, 0.75, 0.15, 0.15, 0.15, 0.15, 0.15])  # kompressorn går kvart 2–3
+    heat = np.full(8, 1.0 / 4)  # räknaren: 1 kWh första timmen, jämnt utsmetat
+    heat[4:] = 0.0
+    (h,) = spread_hourly(times, total, 0.15, heat)
+    assert h.sum() == pytest.approx(1.0)
+    assert h[1] == pytest.approx(0.5) and h[0] == 0.0
+    assert (h <= total + 1e-9).all()
+
+
+def test_heat_blocks_pause_and_catch_up():
+    from hemopt.ext import heat_block_mask, run_with_heat_blocks
+
+    band = Band(20.8, 21.2, 21.0, 21.0)
+    t_out = np.full(96, 0.0)
+    plan, _ = plan_heat(MODEL, t_out, np.full(96, 2.0), 21.0, band, 3.2)
+    mask = heat_block_mask(spiky_prices())
+    assert mask[32:48].any() and mask.sum() <= 16
+    power, temps = run_with_heat_blocks(MODEL, t_out, plan, 21.0, mask, 3.2, band.lo)
+    assert (power[mask] == 0).all()
+    assert temps.min() > band.lo - 0.4  # pausen avbryts innan huset blir kallt
+    assert abs(power.sum() - plan.sum()) < 0.1 * plan.sum()  # värmen tas igen
+    assert not heat_block_mask(spiky_prices(), max_run=1).any()
+
+
+def test_ext_heat_lowers_level3_cost_with_quarter_price():
+    from hemopt.config import ExtPort
+
+    setup = Setup(
+        total_power_entity="sensor.p",
+        outdoor_entity="sensor.o",
+        price=Price(contract="daily"),
+        rooms=[Room(key="a", name="A", climate_entity="climate.a", target=21.0, flex=0)],
+    )
+    band = house_band(setup, {"a": 21.0})
+    t0 = int(datetime(2026, 12, 1).timestamp())
+    times = np.array([t0 + i * 900 for i in range(96)])
+    args = (MODEL, setup, band, times, np.full(96, 0.0), spiky_prices())
+    rest = (np.full(96, 21.0), np.full(96, 0.5), np.full(96, 0.2), Level.OFF)
+    before = {r.level: r.cost for r in simulate_day(*args, *rest)}
+    setup.heat_pump.ext_ports = [ExtPort(entity="climate.ext2", function="heat")]
+    after = {r.level: r.cost for r in simulate_day(*args, *rest)}
+    assert after[Level.COST] < before[Level.COST]
+    off = {r.level: r.cost for r in simulate_day(*args, *rest, heat_max_run=0)}
+    assert off[Level.COST] == pytest.approx(before[Level.COST])

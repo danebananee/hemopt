@@ -31,12 +31,15 @@ def _slug(text: str) -> str:
 def discover(states: list[dict[str, Any]]) -> dict[str, Any]:
     power, outdoor, weather, thermostats, energy, curve, ext = [], [], [], [], [], [], []
     temps = {}
-    dhw_setpoint = None
+    dhw_setpoint = dhw_top = forward_sp = aux = None
     for s in states:
         eid, attrs = s["entity_id"], s.get("attributes", {})
         dom = eid.split(".", 1)[0]
         name = _name(s)
         low = f"{eid} {name}".lower()
+        aux_re = r"add.?heat.?status|aux.?heat.?status|tillsats.*(status|effekt)"
+        if aux is None and dom == "sensor" and re.search(aux_re, low) and _num(s):
+            aux = eid
         dc, unit = attrs.get("device_class"), attrs.get("unit_of_measurement")
         if dom == "sensor" and dc == "power" and unit in ("W", "kW") and _num(s):
             if not re.search(r"phase|fas|l1|l2|l3", low):
@@ -47,6 +50,11 @@ def discover(states: list[dict[str, Any]]) -> dict[str, Any]:
             pattern = r"(warm|hot).?water.?setpoint|varmvatten.*(börvärde|setpoint)"
             if dhw_setpoint is None and re.search(pattern, low):
                 dhw_setpoint = eid
+            if dhw_top is None and re.search(r"(warm|hot).?water.*top|varmvatten.*topp", low):
+                dhw_top = eid
+            fwd = r"heating.?setpoint(?!.?2)|framledning.*(börvärde|setpoint)"
+            if forward_sp is None and re.search(fwd, low) and not eid.endswith("_2"):
+                forward_sp = eid
             if re.search(r"outdoor|ute|outside|utomhus", low):
                 outdoor.append({"entity_id": eid, "name": name})
         elif dom == "weather":
@@ -82,7 +90,9 @@ def discover(states: list[dict[str, Any]]) -> dict[str, Any]:
         heat_out_kwh_entities=pick(r"supp.*energy.*heat(?!.*water)|delivered.*heat"),
         hot_water_out_kwh_entities=pick(r"supp.*energy.*(hot|wat)"),
         curve_entity=curve[0]["entity_id"] if curve else None,
-        hot_water_temp_entity=dhw_setpoint,
+        forward_setpoint_entity=forward_sp,
+        hot_water_temp_entity=dhw_top or dhw_setpoint,
+        aux_entity=aux,
         ext_ports=[ExtPort(entity=e["entity_id"], name=e["name"]) for e in ext],
     )
     rooms = []

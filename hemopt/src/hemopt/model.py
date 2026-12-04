@@ -23,12 +23,16 @@ import numpy as np
 from .config import Setup
 from .store import Store
 
+# Höjs när beräkningsmodellen ändras så att historiken bokförs om.
+MODEL_VERSION = 2
+
 
 @dataclass
 class HouseModel:
     k: float = 0.09  # kWh el per timme och grad
     m: float = -0.4  # kWh el per timme (internvärme, sol)
     tau_h: float = 60.0  # husets tidskonstant i timmar
+    lag_h: int = 3  # hur länge värmen dröjer i golv och element
     cop_heat: float | None = None
     cop_dhw: float | None = None
     dhw_kwh_day: float = 0.0
@@ -158,14 +162,19 @@ def fit(store: Store, setup: Setup, since: int, until: int, now: int) -> HouseMo
         model.base_kw = float(np.clip(np.percentile(d.total, 10), 0.1, 3.0))
     heat = fill_heat(d, model.base_kw)
 
-    # Energisignatur på dygnsnivå (dygnets medel per timme).
+    # Energisignatur på dygnsnivå, räknad på elmätaren: dygnets el minus
+    # hushållsel och varmvatten. Elmätaren är exakt, medan värmepumpens egna
+    # räknare rapporterar klumpvis och ibland står still i ett dygn.
+    dhw_day = float(np.nanmean(d.dhw)) if (~np.isnan(d.dhw)).sum() > 48 else 0.0
     day = (d.ts // 86400).astype(int)
     uniq = np.unique(day)
     rows = []
     for u in uniq:
         sel = day == u
         if sel.sum() >= 20:
-            rows.append((np.mean(d.t_in[sel] - d.t_out[sel]), np.mean(heat[sel])))
+            dhw = np.where(np.isnan(d.dhw[sel]), dhw_day, d.dhw[sel])
+            p1_heat = np.mean(d.total[sel]) - model.base_kw - np.mean(dhw)
+            rows.append((np.mean(d.t_in[sel] - d.t_out[sel]), max(0.0, p1_heat)))
     if len(rows) >= 7:
         X = np.array([[x, 1.0] for x, _ in rows])
         y = np.array([v for _, v in rows])
@@ -177,16 +186,26 @@ def fit(store: Store, setup: Setup, since: int, until: int, now: int) -> HouseMo
             model.default = False
         model.days = len(rows)
 
-    # Tidskonstant: ΔT_inne = a·(ute − inne) + b·värme(3 h medel) + c
-    ok = np.where(np.diff(d.ts) == 3600)[0]
-    ok = ok[ok >= 2]
-    if len(ok) > 72:
-        lag = np.array([heat[i - 2 : i + 1].mean() for i in ok])
+    # Tidskonstant: ΔT_inne = a·(ute − inne) + b·värme(fördröjd) + c. Golv
+    # och element lämnar ifrån sig värmen med olika fördröjning; den som
+    # förklarar temperaturen bäst väljs.
+    best = None
+    for lag_h in (2, 3, 4, 6, 8):
+        ok = np.where(np.diff(d.ts) == 3600)[0]
+        ok = ok[ok >= lag_h]
+        if len(ok) <= 72:
+            continue
+        lag = np.array([heat[i - lag_h + 1 : i + 1].mean() for i in ok])
         X = np.column_stack([d.t_out[ok] - d.t_in[ok], lag, np.ones(len(ok))])
         y = d.t_in[ok + 1] - d.t_in[ok]
-        a, _b, _c = huber_fit(X, y, delta=1.0)
-        if a > 0:
-            model.tau_h = float(np.clip(1.0 / a, 15.0, 250.0))
+        beta = huber_fit(X, y, delta=1.0)
+        r = y - X @ beta
+        score = float(np.median(np.abs(r)))
+        if beta[0] > 0 and beta[1] > 0 and (best is None or score < best[0]):
+            best = (score, beta[0], lag_h)
+    if best:
+        model.tau_h = float(np.clip(1.0 / best[1], 15.0, 250.0))
+        model.lag_h = best[2]
     model.hours = int(len(d.ts))
 
     # Verkningsgrad och varmvatten där mätare finns.

@@ -9,6 +9,7 @@ import numpy as np
 
 from .config import Level, Setup
 from .model import HouseModel, indoor_entities
+from .rooms import RoomStat, room_stats
 from .simulate import DT, house_band, simulate_day
 from .store import Store
 
@@ -36,6 +37,27 @@ def quarter_means(store: Store, entity: str, start: int, end: int) -> dict[int, 
     }
 
 
+def spread_hourly(
+    times: np.ndarray, total: np.ndarray, base_q: float, *series: np.ndarray
+) -> list[np.ndarray]:
+    """Värmepumpens räknare ger kWh per timme. Fördela varje timme på
+    kvartarna efter elmätarens profil (det som går över hushållets basnivå),
+    så att värmen hamnar i de kvartar då kompressorn faktiskt gick. Summan
+    per timme behålls, men aldrig mer än elmätaren visar för kvarten."""
+    hours = times // 3600
+    excess = np.maximum(total - base_q, 0.0)
+    out = [np.array(s, dtype=float) for s in series]
+    for h in np.unique(hours):
+        sel = hours == h
+        e = excess[sel]
+        w = e / e.sum() if e.sum() > 1e-6 else np.full(int(sel.sum()), 1.0 / sel.sum())
+        for o in out:
+            o[sel] = o[sel].sum() * w
+    s = np.sum(out, axis=0)
+    f = np.where(s > total, total / np.maximum(s, 1e-9), 1.0)
+    return [o * f for o in out]
+
+
 def day_bounds(day: date) -> tuple[int, int]:
     start = int(datetime(day.year, day.month, day.day).astimezone().timestamp())
     end = int(datetime.combine(day + timedelta(days=1), datetime.min.time()).astimezone().timestamp())
@@ -49,6 +71,7 @@ def book_day(
     baseline: dict[str, float],
     level_log: list[list[int]],
     day: date,
+    stats: dict[str, RoomStat] | None = None,
 ) -> bool:
     start, end = day_bounds(day)
     times = np.arange(start, end, Q)
@@ -84,7 +107,8 @@ def book_day(
             a[bad] = np.interp(idx[bad], idx[~bad], a[~bad])
 
     hp = store.hp_hours(start, end)
-    if len(hp) >= 22:
+    hp_ok = len(hp) >= 22
+    if hp_ok:
         heat = (
             np.array(
                 [(hp.get((int(t) // 3600) * 3600) or {"heat_kwh": 0})["heat_kwh"] or 0 for t in times],
@@ -99,16 +123,26 @@ def book_day(
             )
             / 4
         )
-    else:
+        # Värmepumpens räknare kan stå still ett dygn och sedan komma ikapp.
+        # Stämmer de inte med elmätaren används elmätaren i stället.
+        rest = total.sum() - heat.sum() - dhw.sum()
+        base_day = model.base_kw * 24
+        hp_ok = 0.4 * base_day <= rest <= 2.5 * base_day
+        if hp_ok:
+            heat, dhw = spread_hourly(times, total, model.base_kw * DT, heat, dhw)
+    if not hp_ok:
         dhw = np.full(n, model.dhw_kwh_day / 96)
         heat = np.maximum(total - model.base_kw * DT - dhw, 0)
     other = np.maximum(total - heat, 0)
 
     active = level_at(level_log, start + 43200)
-    band = house_band(setup, baseline)
+    band = house_band(setup, baseline, stats)
     gain = 1.0
     cop_base = store.get("cop_baseline")
-    if active != Level.OFF and cop_base and len(hp) >= 22:
+    # Bättre verkningsgrad räknas bara in när kurvan bevisligen påverkar
+    # framledningen och hemopt faktiskt har sänkt den.
+    curve_works = (store.get("curve_effect") or {}).get("ok") and (store.get("curve") or {}).get("offset")
+    if active != Level.OFF and cop_base and hp_ok and curve_works:
         out_sum = sum((r["heat_out"] or 0) for r in hp.values())
         in_sum = sum((r["heat_kwh"] or 0) for r in hp.values())
         if in_sum > 2 and out_sum > 0:
@@ -125,7 +159,8 @@ def book_day(
         other,
         active,
         cop_gain=gain,
-        dhw_actual=np.minimum(dhw, other) if len(hp) >= 22 else None,
+        dhw_actual=np.minimum(dhw, other) if hp_ok else None,
+        heat_max_run=(store.get("ext_guard") or {}).get("max_run"),
     )
     key = day.isoformat()
     for r in results:
@@ -147,10 +182,11 @@ def rebuild(
     today = date.today()
     update_cop_baseline(store, level_log)
     day = max(date.fromtimestamp(first), today - timedelta(days=days))
+    stats = room_stats(store, setup, int(datetime.now().timestamp()))
     booked = 0
     while day < today:
         try:
-            booked += book_day(store, setup, model, baseline, level_log, day)
+            booked += book_day(store, setup, model, baseline, level_log, day, stats)
         except Exception:  # noqa: BLE001 – ett trasigt dygn ska inte stoppa resten
             _LOGGER.exception("kunde inte bokföra %s", day)
         day += timedelta(days=1)

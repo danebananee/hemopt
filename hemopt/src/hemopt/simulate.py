@@ -21,9 +21,10 @@ from dataclasses import dataclass
 import numpy as np
 
 from .config import Level, Price, Setup
-from .ext import block_mask, shift_dhw
+from .ext import block_mask, heat_block_mask, run_with_heat_blocks, shift_dhw
 from .model import HouseModel
 from .prices import contract_prices, unit_price
+from .rooms import RoomStat, house_temp
 
 DT = 0.25  # timmar per kvart
 PENALTY = 25.0  # kr per grad·timme utanför komfortbandet i planeringen
@@ -37,18 +38,23 @@ class Band:
     baseline: float  # där termostaterna står utan styrning
 
 
-def house_band(setup: Setup, baseline: dict[str, float] | None = None) -> Band:
+def house_band(
+    setup: Setup, baseline: dict[str, float] | None = None, stats: dict[str, RoomStat] | None = None
+) -> Band:
+    """Husets temperaturband, räknat på vad rummen faktiskt håller vid
+    respektive börvärde (se ``rooms``). Utan rumsdata följer varje rum sitt
+    börvärde."""
     rooms = setup.active_rooms
     if not rooms:
         return Band(20.5, 21.5, 21.0, 21.0)
-    w = np.array([r.weight for r in rooms])
-    w = w / w.sum()
-    lo = float(sum(wi * r.band[0] for wi, r in zip(w, rooms, strict=True)))
-    hi = float(sum(wi * r.band[1] for wi, r in zip(w, rooms, strict=True)))
-    tgt = float(sum(wi * r.target for wi, r in zip(w, rooms, strict=True)))
+    st = stats or {}
     base = baseline or {}
-    bl = float(sum(wi * base.get(r.key, r.target) for wi, r in zip(w, rooms, strict=True)))
-    return Band(lo, hi, tgt, bl)
+    return Band(
+        lo=house_temp(rooms, st, {r.key: r.band[0] for r in rooms}),
+        hi=house_temp(rooms, st, {r.key: r.band[1] for r in rooms}),
+        target=house_temp(rooms, st, {r.key: r.target for r in rooms}),
+        baseline=house_temp(rooms, st, {r.key: base.get(r.key, r.target) for r in rooms}),
+    )
 
 
 def plan_heat(
@@ -120,6 +126,7 @@ def simulate_day(
     active: Level,
     cop_gain: float = 1.0,
     dhw_actual: np.ndarray | None = None,  # varmvattnets el per kvart, ingår i other_actual
+    heat_max_run: int | None = None,  # längsta värmepaus (kvartar) som tillåts just nu
 ) -> list[DayResult]:
     """``cop_gain``: hur mycket bättre värmepumpen gick idag än utan styrning
     (lägre kurva ger högre COP). Utan styrning hade samma värme krävt så
@@ -132,14 +139,26 @@ def simulate_day(
     def steady(t_in: np.ndarray) -> np.ndarray:
         return np.maximum(0.0, model.k * (t_in - t_out) + model.m) * DT
 
+    # Bandet bygger på senaste veckans rum. Flytta det så att den nivå som
+    # kördes hamnar på dygnets uppmätta temperatur; då jämförs nivåerna med
+    # samma utgångsläge och bara skillnaderna mellan dem räknas.
+    if len(t_in_actual):
+        expected = {Level.OFF: band.baseline, Level.ENERGY: band.lo, Level.COST: (band.lo + band.hi) / 2}
+        shift = float(np.mean(t_in_actual)) - expected[active]
+        band = Band(band.lo + shift, band.hi + shift, band.target + shift, band.baseline + shift)
+
     pred = {
         Level.OFF: steady(t_in_actual if active == Level.OFF else np.full_like(t_out, band.baseline)),
         Level.ENERGY: steady(np.full_like(t_out, band.lo)),
     }
     t0 = float(t_in_actual[0]) if len(t_in_actual) else band.target
-    p3, temps3 = plan_heat(
-        model, t_out, quarter, max(min(t0, band.hi), band.lo), band, setup.heat_pump.max_kw
-    )
+    start3 = max(min(t0, band.hi), band.lo)
+    p3, temps3 = plan_heat(model, t_out, quarter, start3, band, setup.heat_pump.max_kw)
+    if setup.heat_pump.ext("heat"):
+        # EXT-ingång som blockerar värmen: pausa under dyra toppar, värm ikapp efteråt.
+        p3, temps3 = run_with_heat_blocks(
+            model, t_out, p3, start3, heat_block_mask(quarter, heat_max_run), setup.heat_pump.max_kw, band.lo
+        )
     pred[Level.COST] = p3 * DT
 
     # Kalibrering: modellen ska träffa dygnets uppmätta värme vid de
@@ -160,7 +179,9 @@ def simulate_day(
         heat = heat_actual if lvl == active else pred[lvl] * cal
         if lvl == Level.OFF and active != Level.OFF:
             heat = heat * cop_gain
-        prices = quarter if lvl == Level.COST else own
+        # Uppmätta dygn kostar det elavtalet faktiskt kostar. Nivå 3 räknas
+        # annars med kvartspris: vad den hade kostat med ett sådant avtal.
+        prices = quarter if lvl == Level.COST and lvl != active else own
         other = other3 if lvl == Level.COST else other_actual
         cost = float(((heat + other) * prices).sum())
         if lvl == active:

@@ -87,9 +87,14 @@ class HeatPump(BaseModel):
     max_kw: float = 3.2  # högsta eleffekt till värme
     # Värmekurvans finjustering (climate/number). Höjs/sänks i små steg.
     curve_entity: str | None = None
+    # Framledningens börvärde (bara läsning): visar om kurvjusteringen verkar.
+    forward_setpoint_entity: str | None = None
     curve_max_step: float = 0.5
     curve_max_total: float = 3.0
-    hot_water_temp_entity: str | None = None  # bara läsning, för tips
+    hot_water_temp_entity: str | None = None  # varmvattnets toppgivare, för tips
+    # Tillsatsens (elpatronens) status, bara läsning: värmepauser kortas om
+    # tillsatsen går in efter dem.
+    aux_entity: str | None = None
     ext_ports: list[ExtPort] = Field(default_factory=list)
 
     def ext(self, function: str) -> list[ExtPort]:
