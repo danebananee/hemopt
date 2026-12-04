@@ -304,3 +304,17 @@ def test_ext_heat_lowers_level3_cost_with_quarter_price():
     assert after[Level.COST] < before[Level.COST]
     off = {r.level: r.cost for r in simulate_day(*args, *rest, heat_max_run=0)}
     assert off[Level.COST] == pytest.approx(before[Level.COST])
+
+
+def test_api_reads_json_bodies(tmp_path):
+    from fastapi.testclient import TestClient
+
+    from hemopt.config import Runtime
+    from hemopt.web import create_app
+
+    rt = Runtime(data_dir=tmp_path, ha_url="http://127.0.0.1:9", ha_token="x", addon=False)
+    with TestClient(create_app(rt)) as client:
+        assert client.post("api/level", json={"level": 1}).json() == {"level": 1}
+        # Utan inställningar går nivå 2 inte att välja, men anropet ska läsas (inte 422).
+        assert client.post("api/level", json={"level": 2}).status_code == 409
+        assert client.post("api/rooms/finns_inte", json={"target": 21}).status_code == 404

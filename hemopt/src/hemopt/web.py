@@ -24,6 +24,19 @@ _LOGGER = logging.getLogger(__name__)
 STATIC = Path(__file__).parent / "static"
 
 
+# Anropens innehåll. De måste ligga på modulnivå: med uppskjutna annoteringar
+# hittar FastAPI inte klasser som definieras inne i en funktion, och läser då
+# parametern som en frågesträng i stället för som JSON (fel 422).
+class LevelIn(BaseModel):
+    level: int
+
+
+class RoomIn(BaseModel):
+    target: float | None = None
+    flex: int | None = None
+    enabled: bool | None = None
+
+
 def price_word(now: float, upcoming: list[float]) -> str:
     if not upcoming:
         return "normal"
@@ -125,9 +138,6 @@ def create_app(runtime: Runtime | None = None) -> FastAPI:
             },
         }
 
-    class LevelIn(BaseModel):
-        level: int
-
     @app.post("/api/level")
     async def set_level(body: LevelIn) -> dict[str, Any]:
         e = eng()
@@ -161,11 +171,6 @@ def create_app(runtime: Runtime | None = None) -> FastAPI:
                 }
             )
         return {"rooms": out, "flex_names": FLEX_NAMES}
-
-    class RoomIn(BaseModel):
-        target: float | None = None
-        flex: int | None = None
-        enabled: bool | None = None
 
     @app.post("/api/rooms/{key}")
     async def update_room(key: str, body: RoomIn) -> dict[str, Any]:
