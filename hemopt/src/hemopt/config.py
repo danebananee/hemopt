@@ -120,6 +120,9 @@ class Runtime(BaseModel):
     @classmethod
     def from_env(cls) -> Runtime:
         supervisor = os.environ.get("SUPERVISOR_TOKEN", "")
+        s6 = Path("/run/s6/container_environment/SUPERVISOR_TOKEN")
+        if not supervisor and s6.exists():
+            supervisor = s6.read_text().strip()
         if supervisor:
             url, token = "http://supervisor/core", supervisor
         else:

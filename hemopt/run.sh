@@ -94,6 +94,25 @@ else
     echo "[hemopt] LK Systems finns inte i Home Assistant — LK Arc Climate installeras inte"
 fi
 
+# s6-overlay (basimagens /init) rensar miljön innan CMD körs. Supervisorns
+# token finns då kvar i s6:s miljökatalog.
+if [[ -z ${SUPERVISOR_TOKEN:-} && -f /run/s6/container_environment/SUPERVISOR_TOKEN ]]; then
+    SUPERVISOR_TOKEN="$(cat /run/s6/container_environment/SUPERVISOR_TOKEN)"
+    export SUPERVISOR_TOKEN
+fi
+if [[ -z ${SUPERVISOR_TOKEN:-} ]]; then
+    # Reserv: token från 0.x-inställningarna, om den finns kvar.
+    LL_TOKEN="$(jq -r '.ha_token // empty' "$OPTIONS" 2>/dev/null || true)"
+    if [[ -n $LL_TOKEN ]]; then
+        export HEMOPT_HA_TOKEN="$LL_TOKEN"
+        export HEMOPT_HA_URL="$(jq -r '.ha_url // "http://homeassistant:8123"' "$OPTIONS")"
+        echo "[hemopt] använder långlivad token från inställningarna"
+    else
+        echo "[hemopt] VARNING: ingen token till Home Assistant"
+    fi
+fi
+echo "[hemopt] SUPERVISOR_TOKEN längd=${#SUPERVISOR_TOKEN}"
+
 export HEMOPT_DATA=/data
 export HEMOPT_LOG_LEVEL="$LOG_LEVEL"
 echo "[hemopt] startar på 0.0.0.0:8099"
