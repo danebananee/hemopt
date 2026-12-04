@@ -172,7 +172,11 @@ class Engine:
             self.store.put("legacy_prices_imported", True)
             _LOGGER.info("importerade %d spotpriser från hemopt 0.x", n)
         await prices.refresh(self.store, self.setup.price.area, days_back=3)
-        await self.sync_heat_pump()
+        if await self.sync_heat_pump() > 48:
+            # Mycket ny värmepumpsdata (första hämtningen): räkna om allt.
+            self.model.fitted_at = 0
+            self.store.put("ledger_rebuild", True)
+            self.store.put("ledger_day", None)
         now = int(time.time())
         if now - self.model.fitted_at > 6 * 3600:
             self.model = await asyncio.to_thread(fit, self.store, self.setup, now - 90 * 86400, now, now)
@@ -192,7 +196,7 @@ class Engine:
         if datetime.now().hour >= 11:
             await self.curve_step()
 
-    async def sync_heat_pump(self) -> None:
+    async def sync_heat_pump(self) -> int:
         hp = self.setup.heat_pump
         groups = {
             "heat": hp.heating_kwh_entities,
@@ -202,7 +206,7 @@ class Engine:
         }
         ids = sorted({e for g in groups.values() for e in g})
         if not ids:
-            return
+            return 0
         last = self.store.last_hp_hour()
         first = self.store.first_sample_ts() or int(time.time()) - 30 * 86400
         start = datetime.fromtimestamp((last or first) - 3 * 3600).astimezone()
@@ -225,6 +229,7 @@ class Engine:
         # ger orimliga värden; de rensas bort.
         rows = [r for r in rows if r[1] is None or r[1] <= hp.max_kw * 2 + 6]
         self.store.add_hp_hours(rows)
+        return len(rows) if last is None else 0
 
     async def curve_step(self) -> None:
         if self.level == Level.OFF or not self.setup.heat_pump.curve_entity:

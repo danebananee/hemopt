@@ -52,8 +52,7 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
     coordinators = _lk_coordinators(hass)
     if not coordinators:
         raise ConfigEntryNotReady(
-            "LK Systems-integrationen saknas eller ar inte klar. "
-            "Installera/starta angoyd/ha-lksystems forst."
+            "LK Systems-integrationen saknas eller ar inte klar. Installera/starta angoyd/ha-lksystems forst."
         )
 
     hass.data.setdefault(DOMAIN, {})

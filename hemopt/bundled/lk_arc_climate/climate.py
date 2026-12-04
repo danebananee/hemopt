@@ -144,9 +144,7 @@ def _migrate_registry_ids(hass: HomeAssistant, mac: str, identity: str) -> None:
         reg_entry = registry.async_get(legacy)
         if reg_entry and reg_entry.platform == DOMAIN:
             try:
-                registry.async_update_entity(
-                    legacy, new_entity_id=desired, new_unique_id=desired_uid
-                )
+                registry.async_update_entity(legacy, new_entity_id=desired, new_unique_id=desired_uid)
                 _LOGGER.warning("LK Arc Climate: registry %s → %s (legacy id)", legacy, desired)
             except Exception:  # noqa: BLE001
                 _LOGGER.exception("LK Arc Climate: kunde inte byta %s till %s", legacy, desired)
