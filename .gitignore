@@ -7,3 +7,5 @@ __pycache__/
 *.db-shm
 *.db-wal
 agent-tools/
+
+node_modules/

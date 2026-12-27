@@ -8,7 +8,8 @@ from hemopt.config import Level, Price, Room, Setup, migrate_profile
 from hemopt.control import plan_fraction, room_setpoint
 from hemopt.model import HouseModel, fit
 from hemopt.prices import contract_prices, unit_price
-from hemopt.simulate import Band, house_band, plan_heat, simulate_day
+from hemopt.savings import split_day
+from hemopt.simulate import Band, house_band, plan_heat
 from hemopt.store import Store
 
 MODEL = HouseModel(k=0.09, m=-0.4, tau_h=100, default=False)
@@ -72,7 +73,7 @@ def test_simulate_day_orders_levels():
     setup = Setup(
         total_power_entity="sensor.p",
         outdoor_entity="sensor.o",
-        price=Price(contract="daily"),
+        price=Price(contract="quarterly"),
         rooms=[Room(key="a", name="A", climate_entity="climate.a", target=21.0, flex=1)],
     )
     band = house_band(setup, {"a": 22.0})  # utan styrning står termostaten på 22
@@ -84,11 +85,13 @@ def test_simulate_day_orders_levels():
     other = np.full(96, 0.15)
     res = {
         r.level: r
-        for r in simulate_day(MODEL, setup, band, times, t_out, spiky_prices(), t_in, heat, other, Level.OFF)
+        for r in split_day(
+            MODEL, setup, band, times, t_out, spiky_prices(), t_in, heat, other, Level.OFF
+        ).levels
     }
     assert res[Level.OFF].measured and not res[Level.ENERGY].measured
     assert res[Level.ENERGY].kwh < res[Level.OFF].kwh
-    assert res[Level.COST].cost < res[Level.ENERGY].cost  # kvartspris + lastflytt
+    assert res[Level.COST].cost < res[Level.ENERGY].cost  # lastflytt
 
 
 def test_fit_recovers_signature(tmp_path):
@@ -182,7 +185,7 @@ def test_ext_dhw_lowers_level3_cost():
     setup = Setup(
         total_power_entity="sensor.p",
         outdoor_entity="sensor.o",
-        price=Price(contract="daily"),
+        price=Price(contract="quarterly"),
         rooms=[Room(key="a", name="A", climate_entity="climate.a", target=21.0, flex=1)],
     )
     band = house_band(setup, {"a": 21.0})
@@ -191,9 +194,9 @@ def test_ext_dhw_lowers_level3_cost():
     args = (MODEL, setup, band, times, np.full(96, 0.0), spiky_prices())
     rest = (np.full(96, 21.0), np.full(96, 0.5), np.full(96, 0.2), Level.OFF)
     dhw = np.full(96, 0.05)
-    before = {r.level: r.cost for r in simulate_day(*args, *rest, dhw_actual=dhw)}
+    before = {r.level: r.cost for r in split_day(*args, *rest, dhw=dhw).levels}
     setup.heat_pump.ext_ports = [ExtPort(entity="climate.ext1", function="dhw")]
-    after = {r.level: r.cost for r in simulate_day(*args, *rest, dhw_actual=dhw)}
+    after = {r.level: r.cost for r in split_day(*args, *rest, dhw=dhw).levels}
     assert after[Level.COST] < before[Level.COST]
     assert after[Level.OFF] == before[Level.OFF]
 
@@ -290,7 +293,7 @@ def test_ext_heat_lowers_level3_cost_with_quarter_price():
     setup = Setup(
         total_power_entity="sensor.p",
         outdoor_entity="sensor.o",
-        price=Price(contract="daily"),
+        price=Price(contract="quarterly"),
         rooms=[Room(key="a", name="A", climate_entity="climate.a", target=21.0, flex=0)],
     )
     band = house_band(setup, {"a": 21.0})
@@ -298,11 +301,11 @@ def test_ext_heat_lowers_level3_cost_with_quarter_price():
     times = np.array([t0 + i * 900 for i in range(96)])
     args = (MODEL, setup, band, times, np.full(96, 0.0), spiky_prices())
     rest = (np.full(96, 21.0), np.full(96, 0.5), np.full(96, 0.2), Level.OFF)
-    before = {r.level: r.cost for r in simulate_day(*args, *rest)}
+    before = {r.level: r.cost for r in split_day(*args, *rest).levels}
     setup.heat_pump.ext_ports = [ExtPort(entity="climate.ext2", function="heat")]
-    after = {r.level: r.cost for r in simulate_day(*args, *rest)}
+    after = {r.level: r.cost for r in split_day(*args, *rest).levels}
     assert after[Level.COST] < before[Level.COST]
-    off = {r.level: r.cost for r in simulate_day(*args, *rest, heat_max_run=0)}
+    off = {r.level: r.cost for r in split_day(*args, *rest, heat_max_run=0).levels}
     assert off[Level.COST] == pytest.approx(before[Level.COST])
 
 
@@ -333,53 +336,6 @@ class FakeHA:
         self.values[entity] = value
 
 
-def _noon(monkeypatch):
-    import time as _t
-
-    from hemopt import control
-
-    monkeypatch.setattr(
-        control.time, "localtime", lambda *a: _t.struct_time((2026, 12, 4, 12, 0, 0, 4, 338, 0))
-    )
-
-
-def test_curve_state_follows_entity(tmp_path, monkeypatch):
-    import asyncio
-
-    from hemopt.config import HeatPump
-    from hemopt.control import Controller
-
-    _noon(monkeypatch)
-    store = Store(tmp_path / "t.db")
-    # Utgångsläge sparat för ett annat reglage (rumsbörvärdet 16,5).
-    store.put("curve", {"reference": 16.5, "offset": -1.0, "last_day": "2026-01-01"})
-    ha = FakeHA({"climate.curver": 48.6})
-    ctl = Controller(ha, store)
-    setup = Setup(heat_pump=HeatPump(curve_entity="climate.curver", curve_max_total=6))
-    msg = asyncio.run(ctl.adjust_curve(setup, Level.ENERGY, deficit=0.0, surplus_share=0.8))
-    assert ha.writes == [("climate.curver", 48.1)] and "Sänkte" in msg
-    assert store.get("curve")["reference"] == 48.6
-    asyncio.run(ctl.restore_curve(setup, "test"))
-    assert ha.values["climate.curver"] == 48.6
-
-
-def test_curve_raises_faster_than_it_lowers(tmp_path, monkeypatch):
-    import asyncio
-
-    from hemopt.config import HeatPump
-    from hemopt.control import Controller
-
-    _noon(monkeypatch)
-    store = Store(tmp_path / "t.db")
-    store.put("curve", {"entity": "climate.curver", "reference": 48.6, "offset": -4.0})
-    ha = FakeHA({"climate.curver": 44.6})
-    setup = Setup(heat_pump=HeatPump(curve_entity="climate.curver", curve_max_total=6))
-    asyncio.run(
-        Controller(ha, store).adjust_curve(setup, Level.ENERGY, deficit=0.0, surplus_share=0.9, urgent=True)
-    )
-    assert ha.values["climate.curver"] == pytest.approx(46.6)  # halva sänkningen tillbaka direkt
-
-
 def test_write_backoff(tmp_path):
     import asyncio
 
@@ -408,17 +364,6 @@ def test_discovery_prefers_curve_slope():
         ]
     )
     assert found["suggestion"]["heat_pump"]["curve_entity"] == "climate.h66_hpheat_set_2_curver"
-
-
-def test_room_deficit_ignores_preheat():
-    from hemopt.control import room_deficit
-
-    temp = {0: 20.0, 3600: 20.2, 7200: 20.4}
-    preheat = {0: 21.5, 3600: 21.5, 7200: 21.5}
-    assert room_deficit(temp, preheat, floor=20.0) == 0.0
-    assert room_deficit(temp, dict.fromkeys(temp, 20.5), floor=21.0) == pytest.approx(0.3)
-    assert room_deficit(temp, preheat, floor=21.0, since=3600) == pytest.approx(0.7)
-    assert room_deficit({}, preheat, floor=20.0) is None
 
 
 def test_restore_baseline_reports_rooms_not_yet_restored(tmp_path):

@@ -45,6 +45,7 @@ class Room(BaseModel):
     flex: int = 1  # 0 ingen, 1 lite, 2 mer
     weight: float = 1.0  # hur stor del av husets värme rummet tar
     enabled: bool = True
+    curve: bool = True  # räknas rummet med när värmekurvan ställs in?
 
     @property
     def flex_c(self) -> float:

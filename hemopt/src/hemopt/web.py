@@ -3,6 +3,7 @@ relativa."""
 
 from __future__ import annotations
 
+import asyncio
 import logging
 import time
 from contextlib import asynccontextmanager
@@ -36,6 +37,7 @@ class RoomIn(BaseModel):
     target: float | None = None
     flex: int | None = None
     enabled: bool | None = None
+    curve: bool | None = None
 
 
 def price_word(now: float, upcoming: list[float]) -> str:
@@ -67,6 +69,7 @@ def create_app(runtime: Runtime | None = None) -> FastAPI:
                 _LOGGER.exception("kunde inte söka värmepumpens mätare")
         if engine.store.get("model_version") != MODEL_VERSION:
             # Ny beräkningsmodell: träna om och bokför om all historik.
+            engine.store.clear_books()
             engine.model.fitted_at = 0
             engine.store.put("ledger_rebuild", True)
             engine.store.put("ledger_day", None)
@@ -83,10 +86,10 @@ def create_app(runtime: Runtime | None = None) -> FastAPI:
     @app.get("/")
     async def index() -> HTMLResponse:
         # Versionsstämpel på filerna så att webbläsaren aldrig visar en gammal panel.
-        stamp = int(max((STATIC / f).stat().st_mtime for f in ("app.js", "styles.css")))
+        stamp = int(max((STATIC / f).stat().st_mtime for f in ("app.js", "app.css")))
         html = (STATIC / "index.html").read_text(encoding="utf-8")
         html = html.replace("static/app.js", f"static/app.js?v={stamp}")
-        html = html.replace("static/styles.css", f"static/styles.css?v={stamp}")
+        html = html.replace("static/app.css", f"static/app.css?v={stamp}")
         return HTMLResponse(html, headers={"Cache-Control": "no-cache"})
 
     app.mount("/static", StaticFiles(directory=STATIC), name="static")
@@ -107,7 +110,6 @@ def create_app(runtime: Runtime | None = None) -> FastAPI:
             upcoming = plan["price"][:96]
             now_price = upcoming[0] if upcoming else None
             word = price_word(now_price or 0, upcoming)
-        out_last = e.store.latest(s.outdoor_entity) if s.outdoor_entity else None
         return {
             "version": __version__,
             "ready": not s.missing(),
@@ -120,11 +122,15 @@ def create_app(runtime: Runtime | None = None) -> FastAPI:
             "errors": e.status.get("errors", []),
             "now": {
                 "indoor": e.current_indoor(),
-                "outdoor": out_last[1] if out_last else (plan.get("t_out", [None])[0] if plan else None),
+                "outdoor": e.outdoor_now(),
                 "price": now_price,
                 "price_word": word,
             },
+            "warnings": e.warnings(),
+            "hp_alive": e.hp_alive,
             "summary": e.summary(),
+            "savings": e.savings(),
+            "curve": e.curve.view(s),
             "tips": e.tips(),
             "events": e.events[:8],
             "plan": plan_view(plan),
@@ -136,8 +142,15 @@ def create_app(runtime: Runtime | None = None) -> FastAPI:
                 "cop": e.model.cop_heat and round(e.model.cop_heat, 2),
                 # False när kurvjusteringen bevisligen inte påverkar framledningen
                 "curve_ok": (curve_effect_for(e.store, s) or {}).get("ok"),
+                "r2": round(e.model.r2, 2),
+                "k_rel": round(e.model.k_rel, 2),
+                "dhw_kwh_day": round(e.model.dhw_kwh_day, 1),
             },
         }
+
+    @app.get("/api/history")
+    async def history(hours: int = 168) -> dict[str, Any]:
+        return await asyncio.to_thread(eng().history, max(24, min(24 * 90, hours)))
 
     @app.post("/api/level")
     async def set_level(body: LevelIn) -> dict[str, Any]:
@@ -163,6 +176,8 @@ def create_app(runtime: Runtime | None = None) -> FastAPI:
                     "key": r.key,
                     "name": r.name,
                     "enabled": r.enabled,
+                    "curve": r.curve,
+                    "stat": st.to_dict() if (st := e.stats.get(r.key)) else None,
                     "target": r.target,
                     "flex": r.flex,
                     "band": r.band,
@@ -185,6 +200,8 @@ def create_app(runtime: Runtime | None = None) -> FastAPI:
             room.flex = max(0, min(2, body.flex))
         if body.enabled is not None:
             room.enabled = body.enabled
+        if body.curve is not None:
+            room.curve = body.curve
         e.save_setup(e.setup)
         e.store.put("ledger_rebuild", True)
         e.store.put("ledger_day", None)
@@ -239,7 +256,9 @@ def plan_view(plan: dict[str, Any]) -> dict[str, Any] | None:
         t = plan["start"] + i * 900
         hours.append(
             {
+                "ts": t,
                 "t": datetime.fromtimestamp(t).strftime("%H"),
+                "out": plan["t_out"][i],
                 "price": round(sum(plan["price"][i : i + 4]) / 4, 2),
                 "power": round(sum(plan["power"][i : i + 4]) / 4, 2),
                 "temp": plan["temps"][i + 4] if i + 4 < len(plan["temps"]) else None,

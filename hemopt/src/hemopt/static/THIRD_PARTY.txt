@@ -1,0 +1,4 @@
+Panelen är byggd med Grafanas öppna gränssnittsbibliotek (@grafana/ui och @grafana/data 13.4.1,
+Apache License 2.0, https://github.com/grafana/grafana) och uPlot (MIT). Grafana är ett varumärke
+som tillhör Grafana Labs. Det här projektet är inte knutet till Grafana Labs.
+Licenstexten finns i LICENSE-grafana.txt och övriga licenser i app.js.LEGAL.txt.
