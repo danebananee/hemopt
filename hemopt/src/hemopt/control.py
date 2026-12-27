@@ -6,8 +6,7 @@
 * Nivå 3 följer planen: varmare inom bandet när elen är billig, svalare
   när den är dyr. Rum utan flexibilitet hålls på önskad temperatur.
 
-Värmekurvan justeras högst en gång per dygn, i små steg och inom en ram
-kring utgångsläget, och bara på nivå 2 och 3.
+Värmekurvan sköts av ``curve``.
 """
 
 from __future__ import annotations
@@ -76,10 +75,10 @@ class Controller:
         return base
 
     async def restore_baseline(self, setup: Setup, only: set[str] | None = None) -> set[str]:
-        """Ställ tillbaka termostaternas egna värden (och kurvan). Returnerar
+        """Ställ tillbaka termostaternas egna värden. Returnerar
         rummen som ännu inte visar sitt värde: molnstyrda termostater kan
         släpa eller misslyckas utan felmeddelande. ``only``: försök bara
-        med dessa rum igen (kurvan rörs då inte)."""
+        med dessa rum igen."""
         base = self.store.get("baseline", {}) or {}
         pending: set[str] = set()
         for r in setup.active_rooms:
@@ -94,8 +93,6 @@ class Controller:
                 await self._write(r.climate_entity, cur, base[r.key], "nivå 1: återställd")
             except Exception:  # noqa: BLE001 – försöks igen
                 _LOGGER.exception("kunde inte återställa %s", r.name)
-        if only is None:
-            await self.restore_curve(setup, "nivå 1: kurvan återställd")
         return pending
 
     async def apply(self, setup: Setup, level: Level, fraction: float | None) -> list[dict]:
@@ -115,78 +112,6 @@ class Controller:
             except Exception:  # noqa: BLE001 – ett rum som inte svarar ska inte stoppa resten
                 _LOGGER.exception("kunde inte ställa %s", r.name)
         return changes
-
-    def _curve_state(self, ent: str) -> dict:
-        """Kurvans utgångsläge och justering. Gäller alltid det reglage som
-        används nu; byts reglaget börjar det om från dess eget värde."""
-        curve = self.store.get("curve", {}) or {}
-        return curve if curve.get("entity") == ent else {"entity": ent}
-
-    async def restore_curve(self, setup: Setup, why: str) -> None:
-        ent = setup.heat_pump.curve_entity
-        if not ent:
-            return
-        curve = self._curve_state(ent)
-        if "reference" in curve and curve.get("offset"):
-            s = await self.ha.state(ent)
-            cur = (s or {}).get("attributes", {}).get("temperature")
-            await self._write(ent, cur, curve["reference"], why)
-            curve["offset"] = 0.0
-            self.store.put("curve", curve)
-
-    async def adjust_curve(
-        self,
-        setup: Setup,
-        level: Level,
-        deficit: float,
-        surplus_share: float,
-        allow_lower: bool = True,
-        urgent: bool = False,
-    ) -> str | None:
-        """Sänk kurvan när alla rum når sitt börvärde med marginal, höj när
-        något rum inte når det. ``deficit``: största genomsnittliga underskott
-        (°C) senaste dygnet. ``surplus_share``: andel av tiden termostaterna
-        stod stängda. ``allow_lower``: falskt när något rum redan får för lite
-        värme, så att det inte blir ännu kallare där. ``urgent``: rummen är
-        kalla just nu; då höjs kurvan direkt (högst var fjärde timme) i
-        stället för vid dygnets kontroll efter klockan 11."""
-        ent, hp = setup.heat_pump.curve_entity, setup.heat_pump
-        if level == Level.OFF or not ent:
-            return None
-        curve = self._curve_state(ent)
-        today = time.strftime("%Y-%m-%d")
-        now = time.time()
-        due = curve.get("last_day") != today and time.localtime().tm_hour >= 11
-        if not due and not (urgent and now - curve.get("last_ts", 0) > 4 * 3600):
-            return None
-        s = await self.ha.state(ent)
-        cur = (s or {}).get("attributes", {}).get("temperature")
-        if cur is None:
-            return None
-        cur = float(cur)
-        curve.setdefault("reference", cur)
-        ref = curve["reference"]
-        step = hp.curve_max_step
-        if deficit > 0.4 or urgent:
-            # Höj snabbare än det sänks: ett steg, eller halva sänkningen om den är större.
-            new = min(cur + max(step, (ref - cur) / 2), ref + hp.curve_max_total)
-            why = "något rum når inte sin temperatur"
-        elif deficit < 0.15 and surplus_share > 0.35 and allow_lower:
-            new = max(cur - step, ref - hp.curve_max_total)
-            why = "alla rum når sin temperatur med marginal"
-        else:
-            new = cur
-            why = ""
-        if due:
-            curve["last_day"] = today
-        curve["offset"] = round(new - ref, 2)
-        if abs(new - cur) >= 0.05:
-            curve["last_ts"] = now
-        self.store.put("curve", curve)
-        if abs(new - cur) >= 0.05:
-            await self._write(ent, cur, round(new, 1), f"värmekurva: {why}")
-            return f"{'Höjde' if new > cur else 'Sänkte'} värmekurvan {abs(new - cur):.1f} grader: {why}."
-        return None
 
 
 async def _flag_state(ha: HomeAssistant, entity: str) -> bool | None:
@@ -324,14 +249,6 @@ def curve_effect(store: Store, setup: Setup, now: int, days: int = 60) -> dict |
         "hours": len(hours),
         "ok": bool(beta[2] >= 0.15),
     }
-
-
-def room_deficit(temp: dict, target: dict, floor: float, since: int = 0) -> float | None:
-    """Hur mycket kallare än termostatens börvärde rummet varit i snitt
-    (timmedel). Börvärdet räknas högst till rummets nedre gräns: när hemopt
-    förvärmer är väntan på värmen inget underskott."""
-    gaps = [min(target[h], floor) - temp[h] for h in temp if h in target and h >= since]
-    return float(np.mean(np.maximum(gaps, 0))) if gaps else None
 
 
 def curve_effect_for(store: Store, setup: Setup) -> dict | None:

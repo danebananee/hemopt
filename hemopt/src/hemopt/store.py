@@ -55,6 +55,12 @@ CREATE TABLE IF NOT EXISTS level_days (
     PRIMARY KEY (day, level)
 ) WITHOUT ROWID;
 
+-- Bokfört dygn: uppmätt kostnad, besparing per orsak och datakvalitet (JSON).
+CREATE TABLE IF NOT EXISTS day_book (
+    day  TEXT PRIMARY KEY,
+    data TEXT NOT NULL
+) WITHOUT ROWID;
+
 -- Logg över allt hemopt skrivit till Home Assistant.
 CREATE TABLE IF NOT EXISTS writes (
     ts       INTEGER NOT NULL,
@@ -201,6 +207,22 @@ class Store:
 
     def level_days(self, since_day: str) -> list[sqlite3.Row]:
         return self.query("SELECT * FROM level_days WHERE day >= ? ORDER BY day, level", (since_day,))
+
+    def put_day(self, day: str, data: dict[str, Any]) -> None:
+        with self.cursor() as cur:
+            cur.execute(
+                "INSERT OR REPLACE INTO day_book VALUES (?, ?)", (day, json.dumps(data, ensure_ascii=False))
+            )
+
+    def days(self, since_day: str) -> list[dict[str, Any]]:
+        rows = self.query("SELECT day, data FROM day_book WHERE day >= ? ORDER BY day", (since_day,))
+        return [{"day": r["day"], **json.loads(r["data"])} for r in rows]
+
+    def clear_books(self) -> None:
+        """Glöm allt som räknats fram. Mätvärdena är kvar och räknas om."""
+        with self.cursor() as cur:
+            for table in ("level_days", "day_book", "hp_hours"):
+                cur.execute(f"DELETE FROM {table}")
 
     # --- skrivlogg ----------------------------------------------------------
     def log_write(self, ts: int, entity: str, old: float | None, new: float, reason: str) -> None:

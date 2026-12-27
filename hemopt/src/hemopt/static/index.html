@@ -4,82 +4,11 @@
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <title>Kostnadsoptimering</title>
-  <link rel="stylesheet" href="static/styles.css">
+  <link rel="stylesheet" href="static/app.css">
+  <script>window.__grafana_build_path__ = "static/";</script>
 </head>
 <body>
-  <header class="top">
-    <div class="brand">
-      <span class="logo" aria-hidden="true"></span>
-      <span>Kostnadsoptimering</span>
-    </div>
-    <nav class="tabs" role="tablist">
-      <button role="tab" data-tab="home" aria-selected="true">Hem</button>
-      <button role="tab" data-tab="rooms">Rum</button>
-      <button role="tab" data-tab="settings">Inställningar</button>
-    </nav>
-  </header>
-
-  <main>
-    <section id="home" class="view">
-      <div id="notice"></div>
-
-      <article class="hero card">
-        <p class="eyebrow" id="hero-label">Sparat denna månad</p>
-        <p class="big" id="hero-value">–</p>
-        <p class="muted" id="hero-sub"></p>
-        <div class="now" id="now"></div>
-      </article>
-
-      <h2>Välj nivå</h2>
-      <p class="hint">Den nivå du inte kör räknas fram i bakgrunden, så du ser vad den hade kostat.</p>
-      <div class="levels" id="levels"></div>
-
-      <h2>Kommande dygn</h2>
-      <article class="card chart-card">
-        <svg id="chart" viewBox="0 0 640 220" role="img" aria-label="Elpris och planerad innetemperatur"></svg>
-        <div class="legend">
-          <span><i class="sw sw-cheap"></i>Billig el</span>
-          <span><i class="sw sw-dear"></i>Dyr el</span>
-          <span><i class="sw sw-line"></i>Planerad innetemperatur</span>
-        </div>
-      </article>
-
-      <div id="tips"></div>
-
-      <details class="card events">
-        <summary>Vad hemopt har gjort</summary>
-        <ul id="events"></ul>
-      </details>
-    </section>
-
-    <section id="rooms" class="view" hidden>
-      <p class="hint">Ställ in vilken temperatur du vill ha och hur mycket rummet får variera.
-        Mer flexibilitet ger större besparing.</p>
-      <div id="room-list" class="room-list"></div>
-    </section>
-
-    <section id="settings" class="view" hidden>
-      <div id="setup"></div>
-    </section>
-  </main>
-
-  <template id="tpl-level">
-    <button class="level card" type="button">
-      <span class="level-head">
-        <span class="radio" aria-hidden="true"></span>
-        <span class="level-name"></span>
-        <span class="badge"></span>
-      </span>
-      <span class="level-desc"></span>
-      <span class="level-figs">
-        <span><b class="cost"></b><small>senaste 30 dygnen</small></span>
-        <span><b class="diff"></b><small>mot ingen styrning</small></span>
-        <span><b class="kwh"></b><small>till värme</small></span>
-      </span>
-      <span class="level-note"></span>
-    </button>
-  </template>
-
-  <script src="static/app.js"></script>
+  <div id="root"></div>
+  <script type="module" src="static/app.js"></script>
 </body>
 </html>

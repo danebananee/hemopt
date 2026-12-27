@@ -10,9 +10,10 @@ from typing import Any
 
 import numpy as np
 
-from . import ledger, prices
+from . import health, ledger, prices, savings
 from .config import LEVEL_NAMES, ExtPort, Level, Runtime, Setup, migrate_profile
-from .control import Controller, apply_ext, curve_effect, curve_effect_for, plan_fraction, room_deficit
+from .control import Controller, apply_ext, curve_effect, curve_effect_for, plan_fraction
+from .curve import CurveController
 from .discovery import discover
 from .ha import HomeAssistant, as_float, power_kw
 from .model import HouseModel, fit
@@ -33,6 +34,7 @@ def _kr(x: float) -> str:
 
 
 HORIZON = 36 * 4
+DEAD_AFTER = 600  # sekunder utan livstecken innan värmepumpen räknas som borta
 
 
 class Engine:
@@ -42,6 +44,7 @@ class Engine:
         self.store = Store(runtime.data_dir / "hemopt.db")
         self.ha = HomeAssistant(runtime.ha_url, runtime.ha_token)
         self.control = Controller(self.ha, self.store)
+        self.curve = CurveController(self.control)
         self.setup = self._load_setup()
         self.model = HouseModel.from_dict(self.store.get("model"))
         self.plan: dict[str, Any] = {}
@@ -50,6 +53,8 @@ class Engine:
         self._tasks: list[asyncio.Task] = []
         self._ext_tip: tuple[float, float, int] = (0.0, 0.0, 0)
         self.stats: dict[str, RoomStat] = {}
+        self.hp_alive: bool | None = None  # None: ingen värmepump att döma efter
+        self._dead_since: int | None = None
 
     # --- inställningar -------------------------------------------------------
     def _load_setup(self) -> Setup:
@@ -89,6 +94,7 @@ class Engine:
         self.event(f"Nivå ändrad till {LEVEL_NAMES[level]}.")
         if level == Level.OFF:
             await self.release_ext()
+            await self.step_curve()
             left = await self.control.restore_baseline(self.setup)
             self.store.put("restore_pending", {"rooms": sorted(left), "until": int(time.time()) + 3 * 3600})
         else:
@@ -159,6 +165,57 @@ class Engine:
             ents += [r.temperature_entity, r.climate_entity]
         return [e for e in ents if e]
 
+    def check_heat_pump(self, states: dict[str, dict], now: int) -> list[tuple[str, int, float]]:
+        """Håll reda på om värmepumpen svarar. Efter tio minuters tystnad
+        sparas nollor för livstecknen, så att timmarna känns igen som döda."""
+        was, self.hp_alive = self.hp_alive, health.alive(self.setup, states)
+        if self.hp_alive is not False:
+            if was is False and now - (self._dead_since or now) > DEAD_AFTER:
+                self.event("Värmepumpen svarar igen.")
+            self._dead_since = None
+            return []
+        if self._dead_since is None:
+            self._dead_since = now
+        if now - self._dead_since < DEAD_AFTER:
+            return []
+        return [(e, now, 0.0) for e in health.probes(self.setup)]
+
+    def warnings(self) -> list[dict[str, str]]:
+        """Det som gör att hemopt inte kan mäta eller styra som det ska."""
+        out, now = [], int(time.time())
+        if self._dead_since and now - self._dead_since >= DEAD_AFTER:
+            out.append(
+                {
+                    "title": "Värmepumpen svarar inte",
+                    "text": "Alla värden från gatewayen är noll eller saknas. Kontrollera att den har ström "
+                    "och att kabeln till värmepumpen sitter i. Kurvan och pauserna rörs inte så länge.",
+                }
+            )
+        silent = []
+        for r in self.setup.active_rooms:
+            last = self.store.latest(f"{r.climate_entity}:target")
+            cur = self.store.latest(r.temperature_entity or f"{r.climate_entity}:current")
+            if last and cur and now - cur[0] < 2 * 3600 and cur[1] < last[1] - 3:
+                out.append(
+                    {
+                        "title": f"{r.name} är {_dec(cur[1])}°",
+                        "text": f"Termostaten är inställd på {_dec(last[1])}°. Kontrollera att slingan får "
+                        "värme: ställdonet, ventilen i golvvärmefördelaren och termostatens batteri.",
+                    }
+                )
+            if not last or now - last[0] > 2 * 3600:
+                silent.append(r.name)
+        if silent and now - self.status["started"] > 900:
+            who = "Ingen termostat" if len(silent) == len(self.setup.active_rooms) else ", ".join(silent)
+            verb = "svarar" if who == "Ingen termostat" else "svarar inte"
+            out.append(
+                {
+                    "title": "Termostater utan kontakt",
+                    "text": f"{who} {verb}. Prova att ladda om termostaternas integration i Home Assistant.",
+                }
+            )
+        return out
+
     async def sample(self) -> None:
         if not self.setup.rooms and not self.setup.total_power_entity:
             self.status["ha_online"] = await self.ha.ping()
@@ -169,8 +226,10 @@ class Engine:
         states = {s["entity_id"]: s for s in await self.ha.states() if s["entity_id"] in wanted}
         self.status["ha_online"] = True
         now = int(time.time())
-        rows: list[tuple[str, int, float]] = []
+        rows: list[tuple[str, int, float]] = self.check_heat_pump(states, now)
         for eid, s in states.items():
+            if self.hp_alive is False and health.from_gateway(self.setup, eid):
+                continue  # nollor från en gateway utan kontakt är inga mätvärden
             attrs = s.get("attributes", {})
             if eid.startswith("climate."):
                 for key, attr in (("current", "current_temperature"), ("target", "temperature")):
@@ -215,7 +274,12 @@ class Engine:
             if eff is not None or curve_effect_for(self.store, self.setup) is None:
                 self.store.put("curve_effect", eff)
             self.store.put("curve_effect_day", date.today().isoformat())
-        if await self.sync_heat_pump() > 48:
+        try:
+            fresh = await self.sync_heat_pump()
+        except Exception as exc:  # noqa: BLE001 – hämtas nästa timme, resten av jobbet ska köras
+            _LOGGER.warning("kunde inte hämta värmepumpens statistik: %s", exc)
+            fresh = 0
+        if fresh > 48:
             # Mycket ny värmepumpsdata (första hämtningen): räkna om allt.
             self.model.fitted_at = 0
             self.store.put("ledger_rebuild", True)
@@ -236,7 +300,7 @@ class Engine:
             self.store.put("ledger_day", today)
             self.store.put("ledger_rebuild", False)
             _LOGGER.info("bokförde %d dygn", n)
-        await self.curve_step()  # adjust_curve avgör när det är dags
+        await self.step_curve()
 
     async def backfill_rooms(self) -> None:
         """Första gången: hämta termostaternas senaste vecka från Home
@@ -284,59 +348,31 @@ class Engine:
                 if it.get("change") is not None:
                     per.setdefault(ts, {})[sid] = float(it["change"])
         rows = []
+        dead = health.dead_hours(self.store, self.setup, int(start.timestamp()), int(time.time()) + 3600)
         for ts, vals in sorted(per.items()):
 
             def total(key: str, vals=vals) -> float | None:
                 have = [vals[e] for e in groups[key] if e in vals]
                 return sum(have) if have else None
 
-            rows.append((ts, total("heat"), total("dhw"), total("hout"), total("dout")))
-        # Räknare som rapporterar klumpvis (första timmen efter ett avbrott)
-        # ger orimliga värden; de rensas bort.
-        rows = [r for r in rows if r[1] is None or r[1] <= hp.max_kw * 2 + 6]
+            limit = hp.max_kw * 2 + 6
+            limits = (limit, limit, limit * 5, limit * 5)
+            if ts in dead:
+                rows.append((ts, None, None, None, None))
+            else:
+                vals_ok = [
+                    health.plausible_hour(total(k), lim) for k, lim in zip(groups, limits, strict=True)
+                ]
+                rows.append((ts, *vals_ok))
         self.store.add_hp_hours(rows)
         return len(rows) if last is None else 0
 
-    async def curve_step(self) -> None:
-        if self.level == Level.OFF or not self.setup.heat_pump.curve_entity:
+    async def step_curve(self) -> None:
+        try:
+            msg = await self.curve.step(self.setup, self.level, self.hp_alive)
+        except Exception:  # noqa: BLE001 – kurvan får inte stoppa resten
+            _LOGGER.exception("kurvsteget misslyckades")
             return
-        effect = curve_effect_for(self.store, self.setup)
-        if effect and not effect.get("ok"):
-            # Kurvjusteringen påverkar inte framledningen i den här värmepumpen.
-            await self.control.restore_curve(self.setup, "värmekurvan påverkar inte framledningen")
-            return
-        now = int(time.time())
-        deficits, recent, idle = [], [], []
-        starving = False
-        for r in self.setup.active_rooms:
-            # Rum som alltid värmer eller aldrig värmer säger inget om kurvan,
-            # men ett rum som redan är för kallt får inte bli kallare.
-            if (st := self.stats.get(r.key)) and st.mode in ("full", "av"):
-                starving |= st.mode == "full" and (st.temp or 0) < (st.target or 0) - 0.5
-                continue
-            ent = r.temperature_entity or f"{r.climate_entity}:current"
-            temp = self.store.hourly_means([ent], now - 86400, now)[ent]
-            tgt = self.store.hourly_means([f"{r.climate_entity}:target"], now - 86400, now)
-            tgt = tgt[f"{r.climate_entity}:target"]
-            # Underskott räknas mot rummets nedre gräns, inte mot hemopts förvärmning.
-            if (d := room_deficit(temp, tgt, r.band[0])) is not None:
-                deficits.append(d)
-            if (d := room_deficit(temp, tgt, r.band[0], since=now - 3 * 3600)) is not None:
-                recent.append(d)
-            heat = self.store.hourly_means([f"{r.climate_entity}:heating"], now - 86400, now)
-            vals = list(heat[f"{r.climate_entity}:heating"].values())
-            if vals:
-                idle.append(1 - float(np.mean(vals)))
-        if not deficits:
-            return
-        msg = await self.control.adjust_curve(
-            self.setup,
-            self.level,
-            max(deficits),
-            float(np.mean(idle)) if idle else 0.0,
-            allow_lower=not starving,
-            urgent=bool(recent) and max(recent) > 0.6,
-        )
         if msg:
             self.event(msg)
 
@@ -344,8 +380,7 @@ class Engine:
     async def forecast_out(self, start: int) -> np.ndarray:
         now_out = None
         if self.setup.outdoor_entity:
-            last = self.store.latest(self.setup.outdoor_entity)
-            now_out = last[1] if last else None
+            now_out = self.outdoor_now()
         fc = []
         if self.setup.weather_entity:
             fc = await self.ha.hourly_forecast(self.setup.weather_entity)
@@ -364,6 +399,17 @@ class Engine:
                 out = out + bias * np.exp(-(times - start) / (12 * 3600))
             return out
         return np.full(HORIZON, now_out if now_out is not None else 5.0)
+
+    def outdoor_now(self) -> float | None:
+        s = self.setup
+        ents = [s.outdoor_entity]
+        if self.hp_alive is False and health.from_gateway(s, s.outdoor_entity):
+            ents = []
+        for ent in [*ents, f"{s.weather_entity}:temperature"]:
+            last = self.store.latest(ent) if ent else None
+            if last and time.time() - last[0] < 3600:
+                return last[1]
+        return None
 
     def current_indoor(self) -> float | None:
         vals, ws = [], []
@@ -426,15 +472,18 @@ class Engine:
                 for p in prices.contract_prices(day_spot, day_times, self.setup.price.contract)
             ]
         )
-        for text in await apply_ext(
-            self.control,
-            self.setup,
-            level,
-            day_prices,
-            (start - day_start) // Q,
-            self.current_indoor(),
-            band,
-        ):
+        ext_events = []
+        if self.hp_alive is not False:  # utan kontakt går inget att ställa
+            ext_events = await apply_ext(
+                self.control,
+                self.setup,
+                level,
+                day_prices,
+                (start - day_start) // Q,
+                self.current_indoor(),
+                band,
+            )
+        for text in ext_events:
             self.event(text)
         if level == Level.OFF:
             # Termostater som inte tog emot sitt gamla värde vid bytet till nivå 1
@@ -481,6 +530,91 @@ class Engine:
         ]
         return {"levels": levels, "daily": daily}
 
+    def savings(self) -> dict[str, Any]:
+        """Besparingen sedan styrningen började, per månad och senaste 30 dygnen."""
+        rows = self.store.days((date.today() - timedelta(days=400)).isoformat())
+        ctl = [r for r in rows if r["level"] != Level.OFF]
+        today = date.today()
+        since30 = (today - timedelta(days=30)).isoformat()
+        month = today.replace(day=1).isoformat()
+        k_rel = self.model.k_rel
+        start = ctl[0]["day"] if ctl else None
+        check = None
+        if start:
+            before = [(r["t_out"], r["kwh_total"]) for r in rows if r["day"] < start]
+            check = savings.meter_check(before, [(r["t_out"], r["kwh_total"]) for r in ctl])
+        last30 = [r for r in rows if r["day"] >= since30]
+        return {
+            "since": start,
+            "total": savings.summarize(ctl, k_rel),
+            "month": savings.summarize([r for r in ctl if r["day"] >= month], k_rel),
+            "d30": savings.summarize([r for r in ctl if r["day"] >= since30], k_rel),
+            "check": check,
+            "contracts": {
+                "days": len(last30),
+                **{c: sum(r["contracts"][c] for r in last30) for c in savings.CONTRACTS},
+                "quarter_l3": sum(r["quarter_l3"] for r in last30),
+            },
+            "days": [
+                {
+                    k: (round(r[k], 3) if isinstance(r[k], float) else r[k])
+                    for k in (
+                        "day",
+                        "level",
+                        "t_out",
+                        "t_in",
+                        "kwh_total",
+                        "kwh_heat",
+                        "cost",
+                        "cost_without",
+                        "save_temp",
+                        "save_curve",
+                        "save_shift",
+                        "hp_ok",
+                    )
+                }
+                for r in rows[-120:]
+            ],
+        }
+
+    def history(self, hours: int) -> dict[str, Any]:
+        """Timserier till graferna. Döda timmar blir luckor, inte nollor."""
+        s, hp = self.setup, self.setup.heat_pump
+        now = int(time.time())
+        since = now // 3600 * 3600 - hours * 3600
+        dead = health.dead_hours(self.store, s, since, now)
+        curve = f"{hp.curve_entity}:target"
+        weather = f"{s.weather_entity}:temperature"
+        rooms = {r.key: r.temperature_entity or f"{r.climate_entity}:current" for r in s.active_rooms}
+        keys = [s.total_power_entity, s.outdoor_entity, hp.forward_setpoint_entity, hp.hot_water_temp_entity]
+        ents = [e for e in [*keys, curve, weather, *rooms.values()] if e]
+        m = self.store.hourly_means(ents, since, now)
+        ts = list(range(since, now, 3600))
+
+        def col(ent: str | None, scale: float = 1.0) -> list[float | None]:
+            src = m.get(ent or "", {})
+            bad = dead if health.from_gateway(s, ent) else set()
+            return [None if t in bad or t not in src else round(src[t] * scale, 2) for t in ts]
+
+        out = health.outdoor_series(s, m.get(s.outdoor_entity or "", {}), m[weather], dead)
+        w = {r.key: r.weight for r in s.active_rooms}
+        temps = {k: col(e) for k, e in rooms.items()}
+        house = []
+        for i in range(len(ts)):
+            have = [(temps[k][i], w[k]) for k in temps if temps[k][i] is not None]
+            total = sum(x for _, x in have)
+            house.append(round(sum(v * x for v, x in have) / total, 2) if total else None)
+        return {
+            "ts": ts,
+            "kw": col(s.total_power_entity, 0.001),
+            "outdoor": [round(out[t], 1) if t in out else None for t in ts],
+            "forward": col(hp.forward_setpoint_entity),
+            "hot_water": col(hp.hot_water_temp_entity),
+            "curve": col(curve),
+            "indoor": house,
+            "rooms": temps,
+        }
+
     def avg_price(self, days: int = 30) -> float:
         """Snittpris per kWh med avgifter, senaste dygnen."""
         now = int(time.time())
@@ -493,7 +627,8 @@ class Engine:
         """Hur varmt varmvattnet brukar bli: median av dygnens högsta värde."""
         now = int(time.time())
         rows = self.store.query(
-            "SELECT ts/86400 AS d, MAX(value) AS v FROM samples WHERE entity_id = ? AND ts >= ? GROUP BY d",
+            "SELECT ts/86400 AS d, MAX(value) AS v FROM samples WHERE entity_id = ? AND ts >= ?"
+            " AND value > 1 GROUP BY d",
             (entity, now - days * 86400),
         )
         vals = [r["v"] for r in rows if r["v"] is not None]
@@ -540,7 +675,7 @@ class Engine:
 
         styrda = [st.duty for st in stats.values() if st.mode == "styrd" and st.duty is not None]
         l1 = self.summary()["levels"][1]
-        if styrda and not cold and max(styrda) < 0.6 and l1["days"] >= 7:
+        if not s.heat_pump.curve_entity and styrda and not cold and max(styrda) < 0.6 and l1["days"] >= 7:
             # Två grader lägre framledning, runt 2 % mindre el per grad, under ett halvår.
             save = l1["d30_kwh"] / l1["days"] * 182 * 0.04 * price
             text = (
@@ -562,12 +697,13 @@ class Engine:
                 out.append((save * 365 / days, "Pausa varmvattnet när elen är dyr", text))
 
         if s.price.contract == "daily":
-            sm = self.summary()["levels"]
-            d, days = sm[2]["d30_cost"] - sm[3]["d30_cost"], sm[3]["days"]
-            if days >= 7 and d > 0:
+            book = self.store.days((date.today() - timedelta(days=30)).isoformat())
+            days = len(book)
+            d = sum(r["cost"] - r["quarter_l3"] for r in book)
+            if days >= 7 and d * 365 / days >= 100:
                 text = (
                     f"Med kvartspris och nivå 3 hade de senaste {days} dygnen kostat {_kr(d)} mindre "
-                    "än nivå 2 med ditt dygnspris."
+                    "än de gjorde med ditt dygnspris."
                 )
                 out.append((d * 365 / days, "Byt till kvartspris", text))
         out.sort(key=lambda x: -x[0])

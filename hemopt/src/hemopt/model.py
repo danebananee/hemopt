@@ -21,10 +21,11 @@ from dataclasses import asdict, dataclass
 import numpy as np
 
 from .config import Setup
+from .health import dead_hours, outdoor_series
 from .store import Store
 
 # Höjs när beräkningsmodellen ändras så att historiken bokförs om.
-MODEL_VERSION = 2
+MODEL_VERSION = 3
 
 
 @dataclass
@@ -38,6 +39,7 @@ class HouseModel:
     dhw_kwh_day: float = 0.0
     base_kw: float = 0.5  # hushållsel utöver värmepumpen
     r2: float = 0.0
+    k_rel: float = 0.3  # relativ osäkerhet i k
     days: int = 0
     hours: int = 0
     fitted_at: int = 0
@@ -101,21 +103,23 @@ def indoor_entities(setup: Setup) -> dict[str, tuple[str, float]]:
 def build_hourly(store: Store, setup: Setup, since: int, until: int) -> Hourly:
     rooms = indoor_entities(setup)
     ents = [e for e, _ in rooms.values()]
-    outdoor = setup.outdoor_entity or f"{setup.weather_entity}:temperature"
+    outdoor, weather = setup.outdoor_entity or "", f"{setup.weather_entity}:temperature"
     total = setup.total_power_entity or ""
-    means = store.hourly_means([*ents, outdoor, total], since, until)
+    means = store.hourly_means([*ents, outdoor, weather, total], since, until)
+    dead = dead_hours(store, setup, since, until)
+    t_outs = outdoor_series(setup, means[outdoor], means[weather], dead)
     hp = store.hp_hours(since, until)
     hours = range((since // 3600) * 3600, until, 3600)
     rows = []
     for h in hours:
         temps = [(means[e].get(h), w) for e, w in rooms.values()]
         temps = [(t, w) for t, w in temps if t is not None]
-        t_out = means[outdoor].get(h)
+        t_out = t_outs.get(h)
         tot = means[total].get(h)
         if len(temps) < max(1, len(rooms) // 2) or t_out is None or tot is None:
             continue
         tot_kwh = tot / 1000 if tot > 50 else tot  # W eller kW
-        row = hp.get(h)
+        row = hp.get(h) if h not in dead else None
         if row is not None and row["heat_kwh"] is not None:
             heat, dhw = row["heat_kwh"], row["dhw_kwh"] or 0.0
             ho, do = row["heat_out"], row["dhw_out"]
@@ -184,6 +188,9 @@ def fit(store: Store, setup: Setup, since: int, until: int, now: int) -> HouseMo
             pred = X @ [k, m]
             model.r2 = float(1 - ((y - pred) ** 2).sum() / max(((y - y.mean()) ** 2).sum(), 1e-9))
             model.default = False
+            sxx = float(((X[:, 0] - X[:, 0].mean()) ** 2).sum())
+            se = float(np.sqrt(((y - pred) ** 2).sum() / max(len(y) - 2, 1) / max(sxx, 1e-9)))
+            model.k_rel = float(np.clip(se / k, 0.15, 1.0))
         model.days = len(rows)
 
     # Tidskonstant: ΔT_inne = a·(ute − inne) + b·värme(fördröjd) + c. Golv

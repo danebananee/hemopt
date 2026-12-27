@@ -8,10 +8,12 @@ from datetime import date, datetime, timedelta
 import numpy as np
 
 from .config import Level, Setup
-from .control import curve_effect_for
+from .curve import coef, day_offset
+from .health import dead_hours, outdoor_series
 from .model import HouseModel, indoor_entities
 from .rooms import RoomStat, room_stats
-from .simulate import DT, house_band, simulate_day
+from .savings import split_day
+from .simulate import DT, house_band
 from .store import Store
 
 _LOGGER = logging.getLogger(__name__)
@@ -36,6 +38,11 @@ def quarter_means(store: Store, entity: str, start: int, end: int) -> dict[int, 
             (entity, start, end),
         )
     }
+
+
+def hourly_to_quarters(store: Store, entity: str, start: int, end: int) -> dict[int, float]:
+    m = store.hourly_means([entity], start, end)[entity]
+    return {h + i * Q: v for h, v in m.items() for i in range(4)}
 
 
 def spread_hourly(
@@ -88,8 +95,10 @@ def book_day(
     wts = np.array([w for _, w in temps])[:, None] * ~np.isnan(arr)
     with np.errstate(invalid="ignore"):
         t_in = np.nansum(np.nan_to_num(arr) * wts, axis=0) / wts.sum(axis=0)
-    outdoor = setup.outdoor_entity or f"{setup.weather_entity}:temperature"
-    oq = quarter_means(store, outdoor, start, end)
+    dead = dead_hours(store, setup, start, end)
+    own_out = quarter_means(store, setup.outdoor_entity or "", start, end)
+    weather = hourly_to_quarters(store, f"{setup.weather_entity}:temperature", start, end)
+    oq = outdoor_series(setup, own_out, weather, dead)
     t_out = np.array([oq.get(int(t), np.nan) for t in times])
     pq = quarter_means(store, setup.total_power_entity or "", start, end)
     total = np.array([pq.get(int(t), np.nan) for t in times])
@@ -107,23 +116,15 @@ def book_day(
         if bad.any():
             a[bad] = np.interp(idx[bad], idx[~bad], a[~bad])
 
-    hp = store.hp_hours(start, end)
+    hp = {h: r for h, r in store.hp_hours(start, end).items() if h not in dead and r["heat_kwh"] is not None}
     hp_ok = len(hp) >= 22
+
+    def per_quarter(col: str) -> np.ndarray:
+        rows = [hp.get(int(t) // 3600 * 3600) for t in times]
+        return np.array([(r[col] if r else 0) or 0 for r in rows], dtype=float) / 4
+
     if hp_ok:
-        heat = (
-            np.array(
-                [(hp.get((int(t) // 3600) * 3600) or {"heat_kwh": 0})["heat_kwh"] or 0 for t in times],
-                dtype=float,
-            )
-            / 4
-        )
-        dhw = (
-            np.array(
-                [(hp.get((int(t) // 3600) * 3600) or {"dhw_kwh": 0})["dhw_kwh"] or 0 for t in times],
-                dtype=float,
-            )
-            / 4
-        )
+        heat, dhw = per_quarter("heat_kwh"), per_quarter("dhw_kwh")
         # Värmepumpens räknare kan stå still ett dygn och sedan komma ikapp.
         # Stämmer de inte med elmätaren används elmätaren i stället.
         rest = total.sum() - heat.sum() - dhw.sum()
@@ -138,21 +139,11 @@ def book_day(
 
     active = level_at(level_log, start + 43200)
     band = house_band(setup, baseline, stats)
-    gain = 1.0
-    cop_base = store.get("cop_baseline")
-    # Bättre verkningsgrad räknas bara in när kurvan bevisligen påverkar
-    # framledningen och hemopt faktiskt har sänkt den.
-    eff = curve_effect_for(store, setup)
-    cv = store.get("curve") or {}
-    curve_works = bool(
-        eff and eff.get("ok") and cv.get("entity") == setup.heat_pump.curve_entity and cv.get("offset")
-    )
-    if active != Level.OFF and cop_base and hp_ok and curve_works:
-        out_sum = sum((r["heat_out"] or 0) for r in hp.values())
-        in_sum = sum((r["heat_kwh"] or 0) for r in hp.values())
-        if in_sum > 2 and out_sum > 0:
-            gain = float(np.clip((out_sum / in_sum) / cop_base, 0.85, 1.5))
-    results = simulate_day(
+    # Kurvan räknas bara när hemopt styr. Avvikelsen översätts till grader
+    # framledning med husets egen uppmätta verkan.
+    offset = day_offset(store, start, end) if active != Level.OFF else 0.0
+    curve_deg = offset * coef(store, setup)
+    b = split_day(
         model,
         setup,
         band,
@@ -163,13 +154,38 @@ def book_day(
         heat,
         other,
         active,
-        cop_gain=gain,
-        dhw_actual=np.minimum(dhw, other) if hp_ok else None,
+        curve_deg=curve_deg,
+        dhw=np.minimum(dhw, other) if hp_ok else None,
         heat_max_run=(store.get("ext_guard") or {}).get("max_run"),
     )
     key = day.isoformat()
-    for r in results:
+    for r in b.levels:
         store.put_level_day(key, int(r.level), r.kwh, r.cost, r.cold_dh, r.measured)
+    store.put_day(
+        key,
+        {
+            "level": int(active),
+            "t_out": float(t_out.mean()),
+            "t_in": float(t_in.mean()),
+            "curve_deg": curve_deg,
+            "hp_ok": bool(hp_ok),
+            "contracts": b.contracts,
+            "quarter_l3": b.quarter_l3,
+            **{
+                k: getattr(b, k)
+                for k in (
+                    "kwh_total",
+                    "kwh_heat",
+                    "kwh_saved",
+                    "cost",
+                    "cost_without",
+                    "save_temp",
+                    "save_curve",
+                    "save_shift",
+                )
+            },
+        },
+    )
     return True
 
 
@@ -185,7 +201,6 @@ def rebuild(
     if not first:
         return 0
     today = date.today()
-    update_cop_baseline(store, level_log)
     day = max(date.fromtimestamp(first), today - timedelta(days=days))
     stats = room_stats(store, setup, int(datetime.now().timestamp()))
     booked = 0
@@ -221,19 +236,3 @@ def dhw_shift_saving(store: Store, setup: Setup, days: int = 30) -> tuple[float,
         total += float((dhw * q).sum() - (shift_dhw(dhw, block_mask(q)) * q).sum())
         n += 1
     return total, n
-
-
-def update_cop_baseline(store: Store, level_log: list[list[int]]) -> None:
-    """COP under dygn utan styrning: referensen för hur bra värmepumpen gick
-    innan hemopt började sänka kurvan. Låses när styrningen väl börjat."""
-    if store.get("cop_baseline") and any(v != int(Level.OFF) for _, v in level_log):
-        return
-    first_control = next((t for t, v in level_log if v != int(Level.OFF)), None)
-    until = first_control or int(datetime.now().timestamp())
-    rows = store.query(
-        "SELECT SUM(heat_out) AS o, SUM(heat_kwh) AS i FROM hp_hours WHERE ts >= ? AND ts < ?"
-        " AND heat_out IS NOT NULL AND heat_kwh IS NOT NULL",
-        (until - 30 * 86400, until),
-    )
-    if rows and rows[0]["i"] and rows[0]["i"] > 20:
-        store.put("cop_baseline", rows[0]["o"] / rows[0]["i"])
